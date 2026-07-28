@@ -1,0 +1,6 @@
+{
+	"packageManager": "pnpm@9.15.9",
+	"devDependencies": {
+		"electron": "^33.4.11"
+	}
+}
