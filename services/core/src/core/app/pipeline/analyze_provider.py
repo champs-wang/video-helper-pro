@@ -7,7 +7,7 @@ import os
 import time
 import logging
 from urllib.parse import urlparse
-from typing import Any, Iterable, Protocol
+from typing import Any, Callable, Iterable, Protocol
 
 import httpx
 from sqlalchemy.exc import OperationalError
@@ -22,7 +22,7 @@ from core.llm.secrets_crypto import decrypt_api_key
 logger = logging.getLogger(__name__)
 
 class AnalyzeProvider(Protocol):
-	def generate_json(self, task_name: str, input_dict: dict, *, max_tokens: int | None = None) -> dict: ...
+	def generate_json(self, task_name: str, input_dict: dict, *, max_tokens: int | None = None, should_cancel: Callable[[], bool] | None = None) -> dict: ...
 
 
 @dataclass(frozen=True)
@@ -340,6 +340,29 @@ def _record_llm_usage_after_call(
 	)
 
 
+def _iter_lines_with_cancel(
+	line_iter: Iterable[str],
+	should_cancel: Callable[[], bool] | None,
+	task_name: str,
+) -> Iterable[str]:
+	"""Wrap an SSE line iterator so a cancellation callback is polled per line.
+
+	Lets long-running streaming requests be interrupted promptly when the user
+	requests stopping the analyze step (instead of waiting for the whole stream).
+	"""
+	if should_cancel is None:
+		yield from line_iter
+		return
+	for line in line_iter:
+		if should_cancel():
+			raise AnalyzeError(
+				code=ErrorCode.JOB_STAGE_FAILED,
+				message="LLM request canceled by user",
+				details={"reason": "user_canceled", "task": task_name},
+			)
+		yield line
+
+
 def _parse_openai_sse_chunks(line_iter: Iterable[str]) -> tuple[str, int, dict[str, Any] | None]:
 	"""Parse OpenAI-compatible SSE stream, concatenate delta.content.
 
@@ -463,7 +486,7 @@ class LLMAnalyzeProvider:
 
 		return resolve_openai_compat_chat_endpoint(self._api_base)
 
-	def generate_json(self, task_name: str, input_dict: dict, *, max_tokens: int | None = None) -> dict:
+	def generate_json(self, task_name: str, input_dict: dict, *, max_tokens: int | None = None, should_cancel: Callable[[], bool] | None = None) -> dict:
 		t_start = time.perf_counter()
 		messages = input_dict.get("messages")
 		if not isinstance(messages, list) or not messages:
@@ -530,7 +553,7 @@ class LLMAnalyzeProvider:
 					if status >= 400:
 						error_body = _read_http_error_body(stream.read())
 						break
-					full_text, chunk_count, raw_usage = _parse_openai_sse_chunks(stream.iter_lines())
+					full_text, chunk_count, raw_usage = _parse_openai_sse_chunks(_iter_lines_with_cancel(stream.iter_lines(), should_cancel, task_name))
 				stream_elapsed_s = time.perf_counter() - t_stream_start
 			except httpx.TimeoutException:
 				if attempt < max_attempts:
@@ -709,7 +732,7 @@ class AnthropicAnalyzeProvider:
 			return self._api_base + "/messages"
 		return self._api_base + "/v1/messages"
 
-	def generate_json(self, task_name: str, input_dict: dict, *, max_tokens: int | None = None) -> dict:
+	def generate_json(self, task_name: str, input_dict: dict, *, max_tokens: int | None = None, should_cancel: Callable[[], bool] | None = None) -> dict:
 		t_start = time.perf_counter()
 		messages = input_dict.get("messages")
 		if not isinstance(messages, list) or not messages:
@@ -803,7 +826,7 @@ class AnthropicAnalyzeProvider:
 					if status >= 400:
 						error_body = _read_http_error_body(stream.read())
 						break
-					full_text, chunk_count, raw_usage = _parse_anthropic_sse_chunks(stream.iter_lines())
+					full_text, chunk_count, raw_usage = _parse_anthropic_sse_chunks(_iter_lines_with_cancel(stream.iter_lines(), should_cancel, task_name))
 				stream_elapsed_s = time.perf_counter() - t_stream_start
 			except httpx.TimeoutException:
 				if attempt < max_attempts:

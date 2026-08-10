@@ -25,6 +25,8 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(
         const [volume, setVolume] = useState(1);
         const [playbackRate, setPlaybackRate] = useState(1);
         const [showSpeedMenu, setShowSpeedMenu] = useState(false);
+        // 用户最近一次选择的倍速（用于对抗外部干扰写回）
+        const userPreferredRateRef = useRef(1);
 
         // 暴露控制方法给父组件
         useImperativeHandle(ref, () => ({
@@ -81,6 +83,7 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(
         // 倍速调整
         const handleSpeedChange = (rate: number) => {
             if (!videoRef.current) return;
+            userPreferredRateRef.current = rate;
             videoRef.current.playbackRate = rate;
             setPlaybackRate(rate);
             setShowSpeedMenu(false);
@@ -100,7 +103,17 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(
                 setDuration(video.duration);
             };
             const handleRateChange = () => {
-                setPlaybackRate(video.playbackRate);
+                const rate = video.playbackRate;
+                // 合法倍速选项（容差比较，避免浮点精度误判）
+                const validRates = [0.5, 1, 1.25, 1.5, 2];
+                const isLegal = validRates.some((r) => Math.abs(rate - r) < 0.01);
+                if (isLegal) {
+                    setPlaybackRate(rate);
+                } else {
+                    // 外部干扰（如浏览器倍速扩展写入 0.7），写回用户最近选择
+                    video.playbackRate = userPreferredRateRef.current;
+                    setPlaybackRate(userPreferredRateRef.current);
+                }
             };
 
             video.addEventListener("play", handlePlay);
@@ -121,17 +134,17 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(
         const safeSrc = (src || "").trim();
 
         return (
-            <div className={`bg-black rounded-lg overflow-hidden flex flex-col group ${className}`}>
+            <div className={`bg-black rounded-lg flex flex-col group ${className}`}>
                 {/* 视频元素容器 - 点击区域 */}
                 <div
-                    className="relative flex-1 bg-black flex items-center justify-center cursor-pointer"
+                    className="relative flex-1 min-h-[200px] bg-black overflow-hidden rounded-t-lg flex items-center justify-center cursor-pointer"
                     onClick={handlePlayPause}
                 >
                     {safeSrc ? (
                         <video
                             ref={videoRef}
                             src={safeSrc}
-                            className="w-full h-full max-h-[80vh]"
+                            className="w-full h-full max-h-[80vh] object-contain"
                             preload="metadata"
                             controls={false} // 使用自定义控件
                         />

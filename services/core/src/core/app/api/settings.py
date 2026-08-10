@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import time
 import logging
@@ -11,9 +12,11 @@ from sqlalchemy.orm import Session
 
 from core.contracts.error_codes import ErrorCode
 from core.contracts.error_envelope import build_error_envelope
+from core.contracts.stages import DEFAULT_STEP_TIMEOUTS_S, PublicStage
 from core.llm.catalog import list_llm_catalog_providers, LLMCatalogProvider
 from core.llm.catalog import find_provider
 from core.llm.catalog import resolve_runtime_model_name
+from core.db.repositories.app_settings import get_app_setting, upsert_app_setting
 from core.db.repositories.llm_settings import (
 	get_llm_provider_secret_meta,
 	delete_llm_provider_secret,
@@ -67,6 +70,11 @@ from core.schemas.settings import (
 	UpdateCustomProviderRequestDTO,
 	UpdateProviderProfileRequestDTO,
 	YtdlpCookiesStatusDTO,
+	PlatformCookiesListDTO,
+	PlatformCookieStatusDTO,
+	AppSettingsDTO,
+	PutAppSettingsRequestDTO,
+	_PLATFORM_COOKIE_INFO,
 )
 from core.llm.provider_profile import resolve_builtin_provider
 from core.settings import get_effective_analyze_settings
@@ -1051,6 +1059,188 @@ def get_ytdlp_cookies_status(request: Request):
 	return YtdlpCookiesStatusDTO(hasFile=False)
 
 
+# ─── Platform Cookies ────────────────────────────────────────────────────────────
+
+_PLATFORM_COOKIES_SUBDIR = "platform_cookies"
+
+
+def _platform_cookies_dir() -> "Path":
+	import pathlib
+	d = pathlib.Path(get_data_dir()) / "cookies" / _PLATFORM_COOKIES_SUBDIR
+	d.mkdir(parents=True, exist_ok=True)
+	return d
+
+
+def _platform_cookies_file(platform: str) -> "Path":
+	return _platform_cookies_dir() / f"{platform}_cookies.txt"
+
+
+@router.get("/settings/ytdlp/platform-cookies", response_model=PlatformCookiesListDTO)
+def get_platform_cookies_list(request: Request):
+	"""List all supported platforms and their cookie file status."""
+	platforms: list[PlatformCookieStatusDTO] = []
+	for pid, (display_name, _domain) in _PLATFORM_COOKIE_INFO.items():
+		p = _platform_cookies_file(pid)
+		if p.exists():
+			stat = p.stat()
+			platforms.append(PlatformCookieStatusDTO(
+				platform=pid,
+				displayName=display_name,
+				hasFile=True,
+				fileName=p.name,
+				updatedAtMs=int(stat.st_mtime * 1000),
+			))
+		else:
+			platforms.append(PlatformCookieStatusDTO(
+				platform=pid,
+				displayName=display_name,
+				hasFile=False,
+			))
+	return PlatformCookiesListDTO(platforms=platforms)
+
+
+@router.get("/settings/ytdlp/platform-cookies/{platform}", response_model=PlatformCookieStatusDTO)
+def get_platform_cookie_status(platform: str, request: Request):
+	"""Get cookie file status for a single platform."""
+	if platform not in _PLATFORM_COOKIE_INFO:
+		return JSONResponse(
+			status_code=404,
+			content=build_error_envelope(
+				code=ErrorCode.VALIDATION_ERROR,
+				message=f"Unknown platform: {platform}",
+				details={"reason": "unknown_platform", "platform": platform},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+	display_name = _PLATFORM_COOKIE_INFO[platform][0]
+	p = _platform_cookies_file(platform)
+	if p.exists():
+		stat = p.stat()
+		return PlatformCookieStatusDTO(
+			platform=platform,
+			displayName=display_name,
+			hasFile=True,
+			fileName=p.name,
+			updatedAtMs=int(stat.st_mtime * 1000),
+		)
+	return PlatformCookieStatusDTO(platform=platform, displayName=display_name, hasFile=False)
+
+
+@router.post("/settings/ytdlp/platform-cookies/{platform}", response_model=OkDTO)
+async def upload_platform_cookies(
+	platform: str,
+	request: Request,
+	file: UploadFile = File(...),
+):
+	"""Upload a cookies .txt file for a specific platform."""
+	if platform not in _PLATFORM_COOKIE_INFO:
+		return JSONResponse(
+			status_code=404,
+			content=build_error_envelope(
+				code=ErrorCode.VALIDATION_ERROR,
+				message=f"Unknown platform: {platform}",
+				details={"reason": "unknown_platform", "platform": platform},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	filename = (file.filename or "").strip()
+	if not filename.lower().endswith(".txt"):
+		return JSONResponse(
+			status_code=400,
+			content=build_error_envelope(
+				code=ErrorCode.VALIDATION_ERROR,
+				message="Only .txt cookies files are supported",
+				details={"reason": "invalid_file_type"},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	content = await file.read(_MAX_COOKIES_SIZE + 1)
+	if len(content) > _MAX_COOKIES_SIZE:
+		return JSONResponse(
+			status_code=400,
+			content=build_error_envelope(
+				code=ErrorCode.VALIDATION_ERROR,
+				message="File too large (max 2 MB)",
+				details={"reason": "file_too_large"},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	dest = _platform_cookies_file(platform)
+	dest.write_bytes(content)
+	logger.info("Platform cookies uploaded for %s: %s", platform, dest)
+	return OkDTO(ok=True)
+
+
+@router.delete("/settings/ytdlp/platform-cookies/{platform}", response_model=OkDTO)
+def delete_platform_cookies(platform: str, request: Request):
+	"""Delete the cookies file for a specific platform."""
+	if platform not in _PLATFORM_COOKIE_INFO:
+		return JSONResponse(
+			status_code=404,
+			content=build_error_envelope(
+				code=ErrorCode.VALIDATION_ERROR,
+				message=f"Unknown platform: {platform}",
+				details={"reason": "unknown_platform", "platform": platform},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+	p = _platform_cookies_file(platform)
+	if p.exists():
+		p.unlink()
+		logger.info("Platform cookies deleted for %s: %s", platform, p)
+	return OkDTO(ok=True)
+
+
+@router.post("/settings/ytdlp/platform-cookies/{platform}/extract", response_model=OkDTO)
+def extract_platform_cookies_from_browser(platform: str, request: Request):
+	"""Extract cookies from the local browser for a specific platform."""
+	if platform not in _PLATFORM_COOKIE_INFO:
+		return JSONResponse(
+			status_code=404,
+			content=build_error_envelope(
+				code=ErrorCode.VALIDATION_ERROR,
+				message=f"Unknown platform: {platform}",
+				details={"reason": "unknown_platform", "platform": platform},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	_domain = _PLATFORM_COOKIE_INFO[platform][1]
+	extract_url = f"https://www.{_domain}/"
+
+	try:
+		from core.external.browser_cookies import extract_cookies_for_url
+	except ImportError:
+		return JSONResponse(
+			status_code=500,
+			content=build_error_envelope(
+				code=ErrorCode.INTERNAL_ERROR,
+				message="Browser cookie extraction module not available",
+				details={"reason": "module_missing"},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	output_path = _platform_cookies_file(platform)
+	result = extract_cookies_for_url(extract_url, output_path)
+	if result is None:
+		return JSONResponse(
+			status_code=500,
+			content=build_error_envelope(
+				code=ErrorCode.INTERNAL_ERROR,
+				message=f"Failed to extract cookies for {platform}. Ensure the browser is running with a debug port or is closed.",
+				details={"reason": "extraction_failed", "platform": platform},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	logger.info("Platform cookies extracted for %s from browser: %s", platform, result)
+	return OkDTO(ok=True)
+
+
 # ─── ASR Settings ───────────────────────────────────────────────────────────
 
 
@@ -1414,3 +1604,61 @@ def prefetch_asr_model(request: Request, body: AsrPrefetchRequestDTO):
 				request_id=getattr(request.state, "request_id", None),
 			),
 		)
+
+
+# ─── App Settings (Obsidian vault path / step timeouts) ─────────────────────
+
+_APP_SETTINGS_KEYS = ["obsidian_vault_path", "step_timeouts"]
+
+# step_timeouts is stored as a JSON string; merge with defaults so partial
+# configs always expose a complete mapping to the frontend.
+_STEP_TIMEOUTS_KEY = "step_timeouts"
+
+
+def _read_step_timeouts(session: Session) -> dict[str, int]:
+    raw = get_app_setting(session, _STEP_TIMEOUTS_KEY)
+    if not raw:
+        return dict(DEFAULT_STEP_TIMEOUTS_S)
+    try:
+        parsed = json.loads(str(raw))
+    except (TypeError, ValueError):
+        return dict(DEFAULT_STEP_TIMEOUTS_S)
+    merged = dict(DEFAULT_STEP_TIMEOUTS_S)
+    if isinstance(parsed, dict):
+        for k, v in parsed.items():
+            try:
+                merged[str(k)] = max(1, int(v))
+            except (TypeError, ValueError):
+                continue
+    return merged
+
+
+@router.get("/settings/app", response_model=AppSettingsDTO)
+def get_app_settings_api(request: Request, session: Session = Depends(get_db_session)):
+    obsidian = get_app_setting(session, "obsidian_vault_path") or ""
+    return AppSettingsDTO(obsidianVaultPath=obsidian, stepTimeouts=_read_step_timeouts(session))
+
+
+@router.put("/settings/app", response_model=OkDTO)
+def put_app_settings_api(
+    body: PutAppSettingsRequestDTO,
+    request: Request,
+    session: Session = Depends(get_db_session),
+):
+    now_ms = _now_ms()
+    if body.obsidianVaultPath is not None:
+        upsert_app_setting(session, "obsidian_vault_path", body.obsidianVaultPath, now_ms)
+    if body.stepTimeouts is not None:
+        # Clamp to sane bounds; only known public stages are stored.
+        known = {s.value for s in PublicStage}
+        cleaned: dict[str, int] = {}
+        for k, v in body.stepTimeouts.items():
+            try:
+                num = max(1, int(v))
+            except (TypeError, ValueError):
+                continue
+            if str(k) in known:
+                cleaned[str(k)] = num
+        upsert_app_setting(session, _STEP_TIMEOUTS_KEY, json.dumps(cleaned, ensure_ascii=False), now_ms)
+    session.commit()
+    return OkDTO(ok=True)

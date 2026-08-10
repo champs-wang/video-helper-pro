@@ -4,7 +4,7 @@ import { HealthBanner } from "@/components/HealthBanner";
 import { CategorySelect } from "@/components/features/categories/CategorySelect";
 import { useCreateJobFromUrl, useCreateJobFromUpload } from "@/lib/api/jobCreationQueries";
 import { useCookiesStatus, useUploadCookies } from "@/lib/api/cookiesQueries";
-import { useState, useRef, useCallback, useEffect } from "react";
+import { useState, useRef, useCallback, useEffect, Suspense } from "react";
 import type { ApiErrorEnvelope } from "@/lib/api/apiClient";
 import { useLocale, useTranslations } from "next-intl";
 import { useSearchParams } from "next/navigation";
@@ -55,7 +55,15 @@ export default function IngestPage() {
 
                 {/* Tab Panels */}
                 <div className="p-8">
-                    {activeTab === "url" ? <UrlForm /> : <UploadForm />}
+                    {activeTab === "url" ? (
+                        <Suspense fallback={<div className="text-sm text-stone-500">加载中...</div>}>
+                            <UrlForm />
+                        </Suspense>
+                    ) : (
+                        <Suspense fallback={<div className="text-sm text-stone-500">加载中...</div>}>
+                            <UploadForm />
+                        </Suspense>
+                    )}
                 </div>
             </div>
         </div>
@@ -257,15 +265,22 @@ function usePresetCategoryId(): string | null {
     return raw;
 }
 
+function usePresetUrl(): string | null {
+    const searchParams = useSearchParams();
+    return searchParams.get("url") || searchParams.get("video") || null;
+}
+
 function UrlForm() {
     const t = useTranslations("Ingest.urlForm");
     const locale = useLocale();
     const presetCategoryId = usePresetCategoryId();
+    const presetUrl = usePresetUrl();
     const [sourceUrl, setSourceUrl] = useState("");
     const [title, setTitle] = useState("");
     const [outputLanguage, setOutputLanguage] = useState(locale === "zh" ? "zh-Hans" : "en");
     const [categoryId, setCategoryId] = useState<string | null>(null);
     const mutation = useCreateJobFromUrl();
+    const autoSubmittedRef = useRef(false);
 
     useEffect(() => {
         if (presetCategoryId) {
@@ -273,6 +288,28 @@ function UrlForm() {
             setCategoryId(presetCategoryId);
         }
     }, [presetCategoryId]);
+
+    // Auto-fill URL from query parameter and auto-submit
+    useEffect(() => {
+        if (presetUrl && isValidUrl(presetUrl)) {
+            setSourceUrl(presetUrl);
+            if (!autoSubmittedRef.current) {
+                // Auto-submit with default settings
+                const timer = setTimeout(() => {
+                    if (!autoSubmittedRef.current) {
+                        autoSubmittedRef.current = true;
+                        mutation.mutate({
+                            sourceUrl: presetUrl.trim(),
+                            title: undefined,
+                            outputLanguage: undefined,
+                            categoryId: presetCategoryId ?? undefined,
+                        });
+                    }
+                }, 100);
+                return () => clearTimeout(timer);
+            }
+        }
+    }, [presetUrl, presetCategoryId]);
 
     const isValidUrl = (url: string) => {
         try {

@@ -23,7 +23,13 @@ export function JobPageClient({ jobId }: { jobId: string }) {
         enabled: true,
     });
 
-    const pollingEnabled = connectionMode !== "sse";
+    // Polling is always enabled as a safety net: it only actually fires while
+    // the job is queued/running (see useJobQueryWithOptions refetchInterval),
+    // and stops automatically once the job reaches a terminal state.
+    // Relying on SSE alone can leave the page stuck on stale data if an event
+    // is lost (backend restart, network blip), because connectionMode stays
+    // "sse" and no refetch would ever happen.
+    const pollingEnabled = true;
     const { data: job, isLoading, error } = useJobQueryWithOptions(jobId, { pollingEnabled });
     const { data: logs } = useJobLogsQueryWithOptions(jobId, undefined, { pollingEnabled });
 

@@ -30,8 +30,11 @@ class MediaSourcePlan:
 _URL_SOURCE_TYPES: set[str] = {"youtube", "bilibili", "url"}
 
 
-def plan_media_source(project: Project) -> MediaSourcePlan:
+def plan_media_source(project: Project, download_base_dir: str | None = None) -> MediaSourcePlan:
 	"""Return a plan for locating/downloading the project's media file.
+
+	If download_base_dir is set, URL downloads go directly into that
+	directory (no 'downloads' subdirectory), instead of DATA_DIR/<project_id>.
 
 	Raises ValueError / PathTraversalBlockedError when the project source fields
 	are inconsistent.
@@ -61,24 +64,23 @@ def plan_media_source(project: Project) -> MediaSourcePlan:
 		if not isinstance(url, str) or not url:
 			raise ValueError("url project requires source_url")
 
-		# If previously downloaded, we can reuse it.
-		rel = project.source_path
+		# Always re-download for URL projects.
+		# project.source_path is a project-level field that may point to a
+		# stale video from a previous job or a different source URL.  For
+		# correctness, every job run must download its own media.
+		rel: str | None = None
 		abs_path: Path | None = None
 		requires_download = True
-		if isinstance(rel, str) and rel:
-			try:
-				abs_path = resolve_under_data_dir(rel)
-				requires_download = False
-			except PathTraversalBlockedError:
-				# Treat invalid path as missing; force re-download.
-				abs_path = None
-				requires_download = True
-				rel = None
 
-		download_dir = (get_data_dir() / project_id / "downloads").resolve()
-		# Ensure download_dir remains under DATA_DIR.
-		if not download_dir.is_relative_to(get_data_dir().resolve()):
-			raise PathTraversalBlockedError("download_dir escapes DATA_DIR")
+		if download_base_dir:
+			download_dir = Path(download_base_dir).resolve()
+			base = Path(download_base_dir).resolve()
+		else:
+			download_dir = (get_data_dir() / project_id / "downloads").resolve()
+			base = get_data_dir().resolve()
+		# Ensure download_dir remains under its base directory.
+		if not download_dir.is_relative_to(base):
+			raise PathTraversalBlockedError("download_dir escapes base directory")
 
 		return MediaSourcePlan(
 			kind="url",

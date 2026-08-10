@@ -59,6 +59,17 @@ def _env_str(name: str) -> str | None:
 	return raw or None
 
 
+def _safe_dir_name(name: str) -> str:
+	"""Sanitize a string for use as a directory name.
+
+	Must produce the same output as obsidian_exporter's safe_title logic
+	so videos and markdown files land under the same project directory.
+	"""
+	safe = "".join(c if c.isalnum() or c in "._- " else "_" for c in name).strip()
+	safe = safe[:80].rstrip(" .") or "untitled"
+	return safe
+
+
 def _wav_duration_s(path: Path) -> float | None:
 	try:
 		with wave.open(str(path), "rb") as wf:
@@ -206,6 +217,12 @@ def map_transcribe_error(exc: Exception) -> dict:
 					"source": exc.details.get("source"),
 				},
 			}
+		if exc.details.get("cookiesNeeded") is True:
+			return {
+				"code": ErrorCode.JOB_STAGE_FAILED,
+				"message": "Cookies needed (platform requires login). Export cookies.txt and pass to yt-dlp.",
+				"details": {"reason": "cookies_needed", "step": "download", "source": exc.details.get("source")},
+			}
 		if exc.details.get("cookiesError") in {"cookie_db_copy_failed", "cookie_dpapi_decrypt_failed"}:
 			return {
 				"code": ErrorCode.JOB_STAGE_FAILED,
@@ -252,7 +269,13 @@ def map_transcribe_error(exc: Exception) -> dict:
 					details[k] = exc.details.get(k)
 		return {"code": ErrorCode.JOB_STAGE_FAILED, "message": "Invalid media content", "details": details}
 
-	return {"code": ErrorCode.JOB_STAGE_FAILED, "message": "Unexpected error", "details": {"reason": "unexpected"}}
+	# Fallback: surface the real exception type + message so unknown failures
+	# are debuggable end-to-end instead of being swallowed into reason=unexpected.
+	msg = str(exc) or exc.__class__.__name__
+	if len(msg) > 300:
+		msg = msg[:297] + "..."
+	reason = "invalid_input" if isinstance(exc, ValueError) else exc.__class__.__name__
+	return {"code": ErrorCode.JOB_STAGE_FAILED, "message": msg, "details": {"reason": reason}}
 
 
 def run_real_transcribe(
@@ -263,6 +286,7 @@ def run_real_transcribe(
 	progress_cb: object | None = None,
 	log_cb: object | None = None,
 	session: object | None = None,
+	obsidian_vault_path: str | None = None,
 ) -> TranscribeArtifacts:
 	"""Real transcribe closed-loop: (optional) yt-dlp → ffmpeg → faster-whisper → transcript file.
 
@@ -275,8 +299,18 @@ def run_real_transcribe(
 		if log_cb and callable(log_cb):
 			log_cb(msg)
 
-	plan = plan_media_source(project)
+	# Ensure project.title is available before planning download path.
 	_maybe_set_project_title(project=project)
+
+	# Compute download base directory using project name. Videos are saved
+	# directly inside the Obsidian vault (vault/<safe_name>/videos) so the
+	# vault can resolve them; no external video storage path is used.
+	safe_name = _safe_dir_name(project.title) if project.title else project.project_id
+	download_base_dir: str | None = None
+	if obsidian_vault_path:
+		download_base_dir = str(Path(obsidian_vault_path) / safe_name / "videos")
+
+	plan = plan_media_source(project, download_base_dir=download_base_dir)
 
 	_progress(0.05, f"mediaSource={plan.kind}")
 	updated_source_path: str | None = None
@@ -286,9 +320,27 @@ def run_real_transcribe(
 		# yt-dlp can be slow for long videos or throttled networks.
 		# subprocess timeout defaults to 20 minutes; make it operator-configurable.
 		timeout_s = float(max(1, _env_int("YTDLP_DOWNLOAD_TIMEOUT_S_WORKER", _env_int("YTDLP_DOWNLOAD_TIMEOUT_S", 20 * 60))))
+		# Downloaded video is named with a millisecond-precision timestamp
+		# (rule: YYYYMMDDHHMMSSmmm), identical to the stamp used by
+		# obsidian_exporter._ensure_video_in_vault so every video file in the
+		# project follows the same naming rule.
+		video_stamp = time.strftime("%Y%m%d%H%M%S", time.localtime()) + f"{int(time.time() * 1000) % 1000:03d}"
 		_progress(0.10, f"download=starting timeoutS={int(timeout_s)}")
 		if not plan.download_dir_abs or not plan.source_url:
 			raise ValueError("invalid url source plan")
+
+		def _download_progress_cb(pct: float) -> None:
+			# Map the real yt-dlp percent (0..100) onto the download sub-range
+			# [0.10, 0.20] of the overall transcribe stage progress so the UI can
+			# render a live download progress bar via the existing progress field.
+			try:
+				pct_f = float(pct)
+			except (TypeError, ValueError):
+				return
+			pct_f = max(0.0, min(100.0, pct_f))
+			value = 0.10 + 0.10 * (pct_f / 100.0)
+			_progress(value, f"download=progress pct={pct_f:.1f}")
+
 		stop_evt = threading.Event()
 		start_ts = time.time()
 
@@ -309,11 +361,15 @@ def run_real_transcribe(
 		th.start()
 		try:
 			with time_pipeline_step(project_id=project.project_id, task_id=job_id, step="transcribe.download"):
+				import logging
+				_log = logging.getLogger(__name__)
+				_log.warning("DEBUG download_dir_abs=%s base_filename=%s job_id=%s", plan.download_dir_abs, video_stamp, job_id)
 				res = download_with_ytdlp(
 					url=plan.source_url,
-					output_dir=plan.download_dir_abs / job_id,
-					base_filename="source",
+					output_dir=plan.download_dir_abs,
+					base_filename=video_stamp,
 					timeout_s=timeout_s,
+					progress_cb=_download_progress_cb,
 				)
 		finally:
 			stop_evt.set()

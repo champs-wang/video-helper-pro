@@ -1,5 +1,5 @@
 <#
-Start Video Helper backend (services/core) for local development.
+Start Video Helper Pro backend (services/core) for local development.
 
 Usage:
   .\scripts\core-dev.ps1

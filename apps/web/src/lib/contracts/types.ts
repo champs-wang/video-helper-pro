@@ -15,6 +15,25 @@ export type JobStage =
   | "keyframe_verify"
   | "assemble_result";
 
+export type PublicStage = "ingest" | "transcribe" | "analyze" | "extract_keyframes" | "assemble_result";
+
+export type StepStatus = "pending" | "running" | "succeeded" | "failed";
+
+export type JobStep = {
+  stage: PublicStage;
+  status: StepStatus;
+  startedAtMs?: number | null;
+  finishedAtMs?: number | null;
+  durationMs?: number | null;
+  error?: {
+    code: string;
+    message: string;
+    details?: unknown;
+  } | null;
+  attempt: number;
+  timeoutS?: number;
+};
+
 export type Job = {
   jobId: string;
   projectId: string;
@@ -27,6 +46,7 @@ export type Job = {
     message: string;
     details?: unknown;
   } | null;
+  steps?: JobStep[];
   updatedAtMs: number;
   createdAtMs?: number;
   startedAtMs?: number;

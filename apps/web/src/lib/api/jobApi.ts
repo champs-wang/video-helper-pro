@@ -1,6 +1,6 @@
 import { apiFetch } from "./apiClient";
 import { endpoints } from "./endpoints";
-import type { Job, LogsResponse } from "../contracts/types";
+import type { Job, LogsResponse, PublicStage } from "../contracts/types";
 import { config } from "../config";
 
 /**
@@ -58,5 +58,34 @@ export async function resumeProjectJob(projectId: string, jobId?: string): Promi
             "content-type": "application/json",
         },
         body: JSON.stringify(jobId ? { jobId } : {}),
+    });
+}
+
+/**
+ * Rerun a single step (and downstream) of a job.
+ */
+export async function rerunJobStep(jobId: string, stage: PublicStage): Promise<Job> {
+    const url = `${config.apiBaseUrl}${endpoints.jobStepRerun(jobId)}`;
+    return apiFetch<Job>(url, {
+        method: "POST",
+        headers: {
+            "content-type": "application/json",
+        },
+        body: JSON.stringify({ stage }),
+    });
+}
+
+/**
+ * Stop a single running step of a job. The worker observes the stop flag at
+ * its next checkpoint and fails the step (reason=stopped_by_user), after which
+ * it can be retried.
+ */
+export async function stopJobStep(jobId: string, stage: PublicStage): Promise<{ ok: boolean }> {
+    const url = `${config.apiBaseUrl}${endpoints.jobStepStop(jobId, stage)}`;
+    return apiFetch<{ ok: boolean }>(url, {
+        method: "POST",
+        headers: {
+            "content-type": "application/json",
+        },
     });
 }

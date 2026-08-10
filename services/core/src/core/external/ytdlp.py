@@ -6,8 +6,10 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from core.db.session import get_data_dir
 from core.storage.safe_paths import PathTraversalBlockedError
@@ -27,6 +29,10 @@ class YtDlpDownloadResult:
 
 
 _LAST_PATH_RE = re.compile(r"^(?:\[download\]\s+)?(?P<path>(?:[A-Za-z]:\\|/).+)$")
+
+# Matches yt-dlp progress lines emitted with --newline, e.g.:
+#   [download]  45.2% of  10.00MiB in 00:01
+_DOWNLOAD_PCT_RE = re.compile(r"\[download\]\s+([\d.]+)%")
 
 
 def _sanitize_output_tail(output: str, *, max_lines: int = 14) -> str:
@@ -56,8 +62,12 @@ def _redact_url(url: str) -> str:
 		return "(invalid-url)"
 
 
-def build_ytdlp_command(*, url: str, output_template: Path) -> list[str]:
+def build_ytdlp_command(*, url: str, output_template: Path, progress: bool = False) -> list[str]:
 	"""Build yt-dlp command args.
+
+	When ``progress`` is True, progress percent lines are emitted one per line
+	(``--newline``) so callers can parse real download progress. Otherwise the
+	previous quiet ``--no-progress`` behavior is preserved.
 	"""
 	out_dir = output_template.parent
 	# Use --paths to force output placement; keep -o as a filename template
@@ -75,7 +85,7 @@ def build_ytdlp_command(*, url: str, output_template: Path) -> list[str]:
 		"yt-dlp",
 		"--ignore-config",
 		"--no-playlist",
-		"--no-progress",
+		*( ["--newline"] if progress else ["--no-progress"] ),
 		"--retries",
 		retries,
 		"--fragment-retries",
@@ -98,19 +108,61 @@ def _env_str(name: str) -> str | None:
 	return raw or None
 
 
-def _apply_optional_network_args(cmd: list[str]) -> list[str]:
+# Maps domain suffixes to platform ids used in data/cookies/platform_cookies/.
+_PLATFORM_DOMAIN_MAP: dict[str, str] = {
+	"douyin.com": "douyin",
+	"bilibili.com": "bilibili",
+	"b23.tv": "bilibili",
+	"youtube.com": "youtube",
+	"youtu.be": "youtube",
+	"xiaohongshu.com": "xiaohongshu",
+	"kuaishou.com": "kuaishou",
+}
+
+
+def _resolve_platform_cookies_file(url: str) -> str | None:
+	"""Return path to a per-platform cookies file if one exists for the given URL."""
+	try:
+		parsed = urlparse(url)
+		host = (parsed.netloc or "").lower()
+	except Exception:
+		return None
+
+	# Match longest domain suffix first.
+	platform: str | None = None
+	best_len = 0
+	for domain, pid in _PLATFORM_DOMAIN_MAP.items():
+		if host == domain or host.endswith("." + domain):
+			if len(domain) > best_len:
+				platform = pid
+				best_len = len(domain)
+	if not platform:
+		return None
+
+	p = Path(get_data_dir()) / "cookies" / "platform_cookies" / f"{platform}_cookies.txt"
+	if p.exists():
+		return str(p)
+	return None
+
+
+def _apply_optional_network_args(cmd: list[str], *, url: str = "") -> list[str]:
 	# Optional headers/cookies for sites with anti-bot checks (e.g. bilibili 412).
 	user_agent = _env_str("YTDLP_USER_AGENT")
 	referer = _env_str("YTDLP_REFERER")
 	cookies_file = _env_str("YTDLP_COOKIES_FILE")
 	cookies_from_browser = _env_str("YTDLP_COOKIES_FROM_BROWSER")
 
+	# Per-platform cookies take priority over the global cookies file.
+	platform_cookies = _resolve_platform_cookies_file(url) if url else None
+
 	out: list[str] = list(cmd)
 	if user_agent:
 		out.extend(["--user-agent", user_agent])
 	if referer:
 		out.extend(["--referer", referer])
-	if cookies_file:
+	if platform_cookies:
+		out.extend(["--cookies", platform_cookies])
+	elif cookies_file:
 		out.extend(["--cookies", cookies_file])
 	if cookies_from_browser:
 		out.extend(["--cookies-from-browser", cookies_from_browser])
@@ -201,14 +253,22 @@ def _resolve_ytdlp_runner() -> list[str] | None:
 	return None
 
 
-def _ensure_under_data_dir(path: Path) -> tuple[Path, str]:
+def _ensure_under_data_dir(path: Path, output_dir: Path | None = None) -> tuple[Path, str]:
 	data_dir = get_data_dir().resolve()
 	abs_path = path.resolve()
 	try:
 		rel = abs_path.relative_to(data_dir).as_posix()
+		return abs_path, rel
 	except Exception:
-		raise PathTraversalBlockedError("download output must be under DATA_DIR")
-	return abs_path, rel
+		pass
+	# Allow output_dir (e.g. obsidian vault videos dir) as a valid base.
+	if output_dir is not None:
+		try:
+			rel = abs_path.relative_to(output_dir.resolve()).as_posix()
+			return abs_path, rel
+		except Exception:
+			pass
+	raise PathTraversalBlockedError("download output must be under DATA_DIR or output_dir")
 
 
 def _pick_downloaded_file(*, output_dir: Path, base_filename: str) -> Path | None:
@@ -221,16 +281,66 @@ def _pick_downloaded_file(*, output_dir: Path, base_filename: str) -> Path | Non
 	return candidates[0] if candidates else None
 
 
+def _run_ytdlp_with_progress(
+	*,
+	cmd: list[str],
+	timeout_s: float,
+	progress_cb: Callable[[float], None],
+) -> tuple[str, int]:
+	"""Run yt-dlp while streaming merged stdout/stderr line by line.
+
+	Parses ``[download] NN.N%`` lines and invokes ``progress_cb`` with a 0..100
+	percentage. Returns ``(output_text, returncode)``. Raises
+	``subprocess.TimeoutExpired`` when the overall deadline elapses (the child is
+	killed so the worker can surface the timeout instead of hanging).
+	"""
+	deadline = time.monotonic() + float(timeout_s)
+	proc = subprocess.Popen(
+		cmd,
+		stdout=subprocess.PIPE,
+		stderr=subprocess.STDOUT,
+		text=True,
+		encoding="utf-8",
+		errors="replace",
+		creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+	)
+	assert proc.stdout is not None
+	lines: list[str] = []
+	try:
+		for raw in proc.stdout:
+			line = (raw or "").rstrip("\r\n")
+			lines.append(line)
+			m = _DOWNLOAD_PCT_RE.search(line)
+			if m:
+				try:
+					pct = float(m.group(1))
+				except ValueError:
+					pct = -1.0
+				if pct >= 0.0:
+					progress_cb(max(0.0, min(100.0, pct)))
+			if time.monotonic() > deadline:
+				proc.kill()
+				raise subprocess.TimeoutExpired(cmd=cmd, timeout=float(timeout_s), output="\n".join(lines))
+	finally:
+		proc.wait()
+	return "\n".join(lines), proc.returncode
+
+
 def download_with_ytdlp(
 	*,
 	url: str,
 	output_dir: Path,
 	base_filename: str = "source",
 	timeout_s: float = 20 * 60,
+	progress_cb: Callable[[float], None] | None = None,
 ) -> YtDlpDownloadResult:
 	"""Download a URL media using yt-dlp.
 
 	Returns absolute and DATA_DIR-relative paths.
+
+	When ``progress_cb`` is provided, yt-dlp is run with per-line progress
+	output and the callback is invoked with the download percentage (0..100).
+	Without it the previous quiet ``--no-progress`` behavior is preserved.
 
 	Raises YtDlpError with kinds:
 	- dependency_missing
@@ -269,29 +379,46 @@ def download_with_ytdlp(
 
 	output_dir.mkdir(parents=True, exist_ok=True)
 	output_template = output_dir / f"{base_filename}.%(ext)s"
-	cmd = runner + build_ytdlp_command(url=url, output_template=output_template)[1:]
-	cmd = _apply_optional_network_args(cmd)
+	cmd = runner + build_ytdlp_command(url=url, output_template=output_template, progress=progress_cb is not None)[1:]
+	cmd = _apply_optional_network_args(cmd, url=url)
 	cmd = _apply_optional_js_runtime_args(cmd)
 	cmd = _apply_optional_extractor_args(cmd)
 
-	try:
-		completed = subprocess.run(
-			cmd,
-			stdout=subprocess.PIPE,
-			stderr=subprocess.STDOUT,
-			text=True,
-			timeout=float(timeout_s),
-			check=False,
-			# Avoid opening a new window on Windows.
-			creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-		)
-	except subprocess.TimeoutExpired:
-		raise YtDlpError("timeout", "yt-dlp timed out")
-	except (PermissionError, OSError):
-		raise YtDlpError("dependency_missing", "yt-dlp is not executable")
+	if progress_cb is not None:
+		try:
+			output, returncode = _run_ytdlp_with_progress(
+				cmd=cmd,
+				timeout_s=float(timeout_s),
+				progress_cb=progress_cb,
+			)
+		except subprocess.TimeoutExpired:
+			raise YtDlpError("timeout", "yt-dlp timed out")
+		except (PermissionError, OSError):
+			raise YtDlpError("dependency_missing", "yt-dlp is not executable")
+		output = (output or "").strip()
+	else:
+		try:
+			completed = subprocess.run(
+				cmd,
+				stdout=subprocess.PIPE,
+				stderr=subprocess.STDOUT,
+				text=True,
+				encoding="utf-8",
+				errors="replace",
+				timeout=float(timeout_s),
+				check=False,
+				# Avoid opening a new window on Windows.
+				creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+			)
+		except subprocess.TimeoutExpired:
+			raise YtDlpError("timeout", "yt-dlp timed out")
+		except (PermissionError, OSError):
+			raise YtDlpError("dependency_missing", "yt-dlp is not executable")
 
-	output = (completed.stdout or "").strip()
-	if completed.returncode != 0:
+		output = (completed.stdout or "").strip()
+		returncode = completed.returncode
+
+	if returncode != 0:
 		# Keep errors non-sensitive: do not echo full URL or full command.
 		safe_url = _redact_url(url)
 		blocked = False
@@ -355,7 +482,7 @@ def download_with_ytdlp(
 			details={"source": safe_url, "outputTail": _sanitize_output_tail(output)},
 		)
 
-	abs_path2, rel = _ensure_under_data_dir(abs_path)
+	abs_path2, rel = _ensure_under_data_dir(abs_path, output_dir=output_dir)
 	return YtDlpDownloadResult(abs_path=abs_path2, rel_path=rel)
 
 
@@ -379,7 +506,7 @@ def fetch_video_title(*, url: str, timeout_s: float = 15.0) -> str | None:
 		"%(title)s",
 		url,
 	]
-	cmd = _apply_optional_network_args(cmd)
+	cmd = _apply_optional_network_args(cmd, url=url)
 	cmd = _apply_optional_js_runtime_args(cmd)
 
 	try:
@@ -388,6 +515,8 @@ def fetch_video_title(*, url: str, timeout_s: float = 15.0) -> str | None:
 			stdout=subprocess.PIPE,
 			stderr=subprocess.STDOUT,
 			text=True,
+			encoding="utf-8",
+			errors="replace",
 			timeout=float(timeout_s),
 			check=False,
 			creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -437,7 +566,7 @@ def probe_url_support(*, url: str, timeout_s: float = 8.0) -> tuple[bool | None,
 		"%(extractor)s",
 		url,
 	]
-	cmd = _apply_optional_network_args(cmd)
+	cmd = _apply_optional_network_args(cmd, url=url)
 
 	try:
 		completed = subprocess.run(
@@ -445,6 +574,8 @@ def probe_url_support(*, url: str, timeout_s: float = 8.0) -> tuple[bool | None,
 			stdout=subprocess.PIPE,
 			stderr=subprocess.STDOUT,
 			text=True,
+			encoding="utf-8",
+			errors="replace",
 			timeout=float(timeout_s),
 			check=False,
 			creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

@@ -1,6 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { queryKeys } from "./queryKeys";
-import { fetchSettings, updateSettings } from "./settingsApi";
+import { fetchSettings, updateSettings, fetchAppSettings, updateAppSettings } from "./settingsApi";
 
 export function useSettings() {
     return useQuery({
@@ -15,8 +15,25 @@ export function useUpdateSettings() {
     return useMutation({
         mutationFn: updateSettings,
         onSuccess: () => {
-            // Invalidate settings query to refetch
             queryClient.invalidateQueries({ queryKey: queryKeys.settings });
+        },
+    });
+}
+
+export function useAppSettings() {
+    return useQuery({
+        queryKey: queryKeys.appSettings,
+        queryFn: fetchAppSettings,
+    });
+}
+
+export function useUpdateAppSettings() {
+    const queryClient = useQueryClient();
+
+    return useMutation({
+        mutationFn: updateAppSettings,
+        onSuccess: () => {
+            queryClient.invalidateQueries({ queryKey: queryKeys.appSettings });
         },
     });
 }

@@ -47,6 +47,26 @@ _INTERNAL_STAGE_TO_PUBLIC.update(
 INTERNAL_STAGE_TO_PUBLIC_STAGE = MappingProxyType(_INTERNAL_STAGE_TO_PUBLIC)
 
 
+# Pipeline execution order of public stages (used by step management UI/API).
+PUBLIC_STAGES_ORDER: tuple[PublicStage, ...] = (
+    PublicStage.INGEST,
+    PublicStage.TRANSCRIBE,
+    PublicStage.ANALYZE,
+    PublicStage.EXTRACT_KEYFRAMES,
+    PublicStage.ASSEMBLE_RESULT,
+)
+
+# Default per-step timeout in seconds.  Overridable via app_settings key
+# "step_timeouts" (JSON dict keyed by public stage value).
+DEFAULT_STEP_TIMEOUTS_S: dict[str, int] = {
+    PublicStage.INGEST.value: 1200,
+    PublicStage.TRANSCRIBE.value: 1800,
+    PublicStage.ANALYZE.value: 900,
+    PublicStage.EXTRACT_KEYFRAMES.value: 600,
+    PublicStage.ASSEMBLE_RESULT.value: 300,
+}
+
+
 def to_public_stage(internal_stage: str | PublicStage) -> PublicStage:
     """Map internal stage identifier to a stable external stage."""
 

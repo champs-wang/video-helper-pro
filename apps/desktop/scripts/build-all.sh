@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Video Helper Desktop — Full release build (macOS/Linux)
+# Video Helper Pro Desktop — Full release build (macOS/Linux)
 #
 # Rough equivalents of apps/desktop/scripts/build-all.ps1 (Windows).
 # Steps:

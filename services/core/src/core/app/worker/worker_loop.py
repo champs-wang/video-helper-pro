@@ -10,7 +10,7 @@ import uuid
 import mimetypes
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
@@ -33,16 +33,19 @@ from core.app.pipeline.keyframe_verify import (
 )
 from core.app.pipeline.transcribe_real import map_transcribe_error, run_real_transcribe
 from core.contracts.error_codes import ErrorCode
+from core.contracts.stages import DEFAULT_STEP_TIMEOUTS_S, PUBLIC_STAGES_ORDER
 from core.db.session import get_sessionmaker
 from core.db.session import get_data_dir
 from core.pipeline.stages.assemble_result import AssembleResultError, assemble_result
 from core.db.repositories.job_queue import (
+    _normalize_running_steps_for_terminal_status,
     claim_next_queued_job,
     count_running_jobs,
     mark_job_failed,
     mark_job_succeeded,
     requeue_running_jobs,
 )
+from core.db.repositories.app_settings import get_app_setting
 from core.db.models.job import Job
 from core.db.models.asset import Asset
 from core.db.models.project import Project
@@ -240,18 +243,29 @@ def _recover_artifacts(*, session: Session, job: Job, project: Project) -> None:
 
     data_dir = get_data_dir().resolve()
 
+    # A full retry (jobs.py retry_job) resets stage to "ingest" and clears stale
+    # artifacts (transcript/external_plan/source_path).  Skip recovery in that
+    # case so old disk artifacts do not resurrect those cleared fields, which
+    # would make the retry reuse the previous media/transcript instead of
+    # regenerating (MD/mindmap re-generation and media re-download).
+    if getattr(job, "stage", None) == "ingest":
+        return
+
     # Recover downloaded media path for URL projects when project.source_path is missing.
     if (not isinstance(getattr(project, "source_path", None), str)) or not project.source_path:
         try:
-            dl_dir = (data_dir / project.project_id / "downloads" / job.job_id).resolve()
+            dl_dir = (data_dir / project.project_id / "downloads").resolve()
             if dl_dir.is_relative_to(data_dir) and dl_dir.exists() and dl_dir.is_dir():
                 candidates = [
                     p
-                    for p in dl_dir.glob("source.*")
-                    if p.is_file() and not p.name.endswith(".part") and p.stat().st_size > 0
+                    for p in dl_dir.glob("*")
+                    if p.is_file()
+                    and p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".flv", ".ts"}
+                    and not p.name.endswith(".part")
+                    and p.stat().st_size > 0
                 ]
                 if candidates:
-                    media_abs = sorted(candidates, key=lambda p: p.name)[0].resolve()
+                    media_abs = sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)[0].resolve()
                     if media_abs.is_relative_to(data_dir):
                         project.source_path = media_abs.relative_to(data_dir).as_posix()
                         project.updated_at_ms = _now_ms()
@@ -301,6 +315,272 @@ def _recover_artifacts(*, session: Session, job: Job, project: Project) -> None:
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+class StepTimeoutError(Exception):
+    """Raised when a step exceeds its configured timeout (checkpoint-style)."""
+
+    def __init__(self, *, stage: str, timeout_s: float) -> None:
+        self.stage = stage
+        self.timeout_s = float(timeout_s)
+        super().__init__(f"step {stage} timed out after {self.timeout_s:.0f}s")
+
+
+class StepStoppedError(Exception):
+    """Raised when a running step receives a user stop request (checkpoint-style).
+
+    The API sets ``job.steps[stage]["stopRequested"] = true``; the worker polls
+    for this flag between long-running sub-calls and aborts the pipeline at the
+    next checkpoint.
+    """
+
+    def __init__(self, *, stage: str) -> None:
+        self.stage = stage
+        super().__init__(f"step {stage} stopped by user")
+
+
+# ---------------------------------------------------------------------------
+# Step-level state management.
+#
+# job.steps is a JSON column shaped as:
+#   {
+#     "<public_stage>": {
+#       "status": "pending" | "running" | "succeeded" | "failed",
+#       "startedAtMs": int | None,
+#       "finishedAtMs": int | None,
+#       "durationMs": int | None,
+#       "error": dict | None,
+#       "attempt": int,
+#       "timeoutS": float,
+#     },
+#     ...
+#   }
+# ---------------------------------------------------------------------------
+
+_PUBLIC_STAGE_FROM_INTERNAL = {
+    "ingest": "ingest",
+    "download": "ingest",
+    "fetch_source": "ingest",
+    "upload": "ingest",
+    "decode": "ingest",
+    "speech_to_text": "transcribe",
+    "transcribe": "transcribe",
+    "chunk_summaries": "analyze",
+    "plan": "analyze",
+    "highlights": "analyze",
+    "mindmap": "analyze",
+    "keyframes": "extract_keyframes",
+    "keyframe_verify": "extract_keyframes",
+    "assemble_result": "assemble_result",
+    "assemble_result.snapshot": "assemble_result",
+    "assemble_result.final": "assemble_result",
+}
+
+
+def _public_stage_for(internal_stage: str) -> str:
+    return _PUBLIC_STAGE_FROM_INTERNAL.get(str(internal_stage), "analyze")
+
+
+def _ensure_step_records(job: Job) -> dict:
+    steps = job.steps if isinstance(job.steps, dict) else {}
+    changed = False
+    for st in PUBLIC_STAGES_ORDER:
+        rec = steps.get(st)
+        if not isinstance(rec, dict):
+            steps[st] = {"status": "pending", "attempt": 0}
+            changed = True
+    if changed:
+        job.steps = steps
+    return steps
+
+
+def _step_status(job: Job, stage: str) -> str:
+    steps = job.steps if isinstance(job.steps, dict) else {}
+    rec = steps.get(stage)
+    if isinstance(rec, dict):
+        return str(rec.get("status") or "pending")
+    return "pending"
+
+
+def _step_succeeded(job: Job, stage: str) -> bool:
+    return _step_status(job, stage) == "succeeded"
+
+
+def _step_should_run(job: Job, stage: str) -> bool:
+    return not _step_succeeded(job, stage)
+
+
+def _source_video_ready(project: Project) -> bool:
+    """True when the project's source video is already available locally.
+
+    upload: source_path points to the uploaded media file (set at creation).
+    url: source_path is persisted by the worker after a successful download
+        (or restored by _recover_artifacts on resume).
+
+    Only the DB field is consulted: it is the single source of truth for
+    "the video has been imported" and is written exactly when the media file
+    lands on disk.
+    """
+    return isinstance(getattr(project, "source_path", None), str) and bool(project.source_path.strip())
+
+
+def _step_timeout_for(*, session: Session, stage: str) -> float:
+    default_s = DEFAULT_STEP_TIMEOUTS_S.get(stage, 600)
+    try:
+        raw = get_app_setting(session, "step_timeouts")
+    except Exception:
+        raw = None
+    if isinstance(raw, str) and raw.strip():
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            val = obj.get(stage)
+            if isinstance(val, (int, float)) and float(val) > 0:
+                return float(val)
+    return float(default_s)
+
+
+def _step_begin(*, session: Session, job: Job, stage: str, timeout_s: float) -> None:
+    steps = _ensure_step_records(job)
+    rec = steps.get(stage)
+    if not isinstance(rec, dict):
+        rec = {}
+        steps[stage] = rec
+    rec["status"] = "running"
+    rec["startedAtMs"] = _now_ms()
+    rec["finishedAtMs"] = None
+    rec["durationMs"] = None
+    rec["error"] = None
+    rec["attempt"] = int(rec.get("attempt") or 0) + 1
+    rec["timeoutS"] = float(timeout_s)
+    job.steps = steps
+    flag_modified(job, "steps")
+    session.add(job)
+    session.commit()
+    GLOBAL_JOB_EVENT_BUS.emit_state(
+        job_id=job.job_id,
+        project_id=job.project_id,
+        stage=stage,
+        message="step=running",
+    )
+
+
+def _step_check_timeout(*, session: Session, job: Job, stage: str) -> None:
+    """Checkpoint-style timeout: raises StepTimeoutError if the step's deadline
+    has passed. Call this between long-running sub-calls (never inside one)."""
+    steps = job.steps if isinstance(job.steps, dict) else {}
+    rec = steps.get(stage)
+    if not isinstance(rec, dict):
+        return
+    started = rec.get("startedAtMs")
+    timeout_s = rec.get("timeoutS")
+    if not isinstance(started, int) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
+        return
+    elapsed_s = (_now_ms() - started) / 1000.0
+    if elapsed_s > float(timeout_s):
+        raise StepTimeoutError(stage=stage, timeout_s=float(timeout_s))
+
+
+def _step_check_stop(*, session: Session, job: Job, stage: str) -> None:
+    """Checkpoint-style stop: raises StepStoppedError if the current step has a
+    pending user stop request.
+
+    The stop flag is written by POST /jobs/{jobId}/steps/{stage}/stop through a
+    separate DB session, so the job row must be refreshed here to observe it.
+    Call between long-running sub-calls (never inside one).
+    """
+    try:
+        session.refresh(job)
+    except Exception:
+        # If refresh fails, keep going (best-effort).
+        return
+    steps = job.steps if isinstance(job.steps, dict) else {}
+    rec = steps.get(stage)
+    if isinstance(rec, dict) and rec.get("stopRequested") is True:
+        raise StepStoppedError(stage=stage)
+
+
+def _step_succeed(*, session: Session, job: Job, stage: str) -> None:
+    steps = job.steps if isinstance(job.steps, dict) else {}
+    rec = steps.get(stage)
+    if not isinstance(rec, dict):
+        rec = {}
+        steps[stage] = rec
+    now_ms = _now_ms()
+    started = rec.get("startedAtMs")
+    rec["status"] = "succeeded"
+    rec["finishedAtMs"] = now_ms
+    rec["durationMs"] = int(now_ms - started) if isinstance(started, int) else None
+    rec["error"] = None
+    job.steps = steps
+    flag_modified(job, "steps")
+    session.add(job)
+    session.commit()
+    GLOBAL_JOB_EVENT_BUS.emit_state(
+        job_id=job.job_id,
+        project_id=job.project_id,
+        stage=stage,
+        message="step=succeeded",
+    )
+
+
+def _step_fail(*, session: Session, job: Job, stage: str, error: dict | None, timeout: bool = False) -> None:
+    steps = job.steps if isinstance(job.steps, dict) else {}
+    rec = steps.get(stage)
+    if not isinstance(rec, dict):
+        rec = {}
+        steps[stage] = rec
+    now_ms = _now_ms()
+    started = rec.get("startedAtMs")
+    rec["status"] = "failed"
+    rec["finishedAtMs"] = now_ms
+    rec["durationMs"] = int(now_ms - started) if isinstance(started, int) else None
+    if isinstance(error, dict):
+        rec["error"] = error
+    if timeout:
+        rec["timeout"] = True
+    job.steps = steps
+    flag_modified(job, "steps")
+    session.add(job)
+    session.commit()
+    GLOBAL_JOB_EVENT_BUS.emit_state(
+        job_id=job.job_id,
+        project_id=job.project_id,
+        stage=stage,
+        message="step=failed",
+    )
+
+
+def _collect_plan_asset_refs(plan: dict) -> list[dict]:
+    """Reconstruct asset refs from a cached plan's contentBlocks (used when the
+    extract_keyframes step is skipped during a downstream rerun)."""
+    refs: list[dict] = []
+    seen: set[str] = set()
+    blocks = plan.get("contentBlocks") if isinstance(plan, dict) else None
+    if not isinstance(blocks, list):
+        return refs
+    for b in blocks:
+        if not isinstance(b, dict):
+            continue
+        hls = b.get("highlights")
+        if not isinstance(hls, list):
+            continue
+        for h in hls:
+            if not isinstance(h, dict):
+                continue
+            kfs = h.get("keyframes")
+            if isinstance(kfs, list):
+                for kf in kfs:
+                    if isinstance(kf, dict) and isinstance(kf.get("assetId"), str) and kf["assetId"] not in seen:
+                        seen.add(kf["assetId"])
+                        refs.append({"assetId": kf["assetId"], "kind": "image"})
+            kf_single = h.get("keyframe")
+            if isinstance(kf_single, dict) and isinstance(kf_single.get("assetId"), str) and kf_single["assetId"] not in seen:
+                seen.add(kf_single["assetId"])
+                refs.append({"assetId": kf_single["assetId"], "kind": "image"})
+    return refs
 
 
 def _log(*, job_id: str, project_id: str, stage: str, level: str, message: str) -> None:
@@ -523,7 +803,47 @@ class PipelineJobProcessor:
             # Best-effort recovery for resumability (e.g., failed/canceled->resume).
             _recover_artifacts(session=session, job=job, project=project)
 
+            # Ensure per-step records exist so the UI can render step state immediately.
+            _ensure_step_records(job)
+            session.add(job)
+            session.commit()
+
             try:
+                # ---- Ingest (import/download source video) ----
+                # The public ingest step was never driven to a terminal state:
+                # the actual download happens inside run_real_transcribe
+                # (transcribe stage). Advance it here:
+                # - If the source video is already available (upload path set at
+                #   creation, URL download persisted, or artifacts recovered on
+                #   resume), mark ingest succeeded immediately.
+                # - Otherwise mark it running so the UI shows "importing"; the
+                #   transcribe-completion path below flips it to succeeded once
+                #   the video is guaranteed to be on disk.
+                if _step_should_run(job, "ingest"):
+                    if _source_video_ready(project):
+                        _step_succeed(session=session, job=job, stage="ingest")
+                        _log(
+                            job_id=job.job_id,
+                            project_id=job.project_id,
+                            stage="ingest",
+                            level="info",
+                            message="ingest succeeded (source video already available)",
+                        )
+                    else:
+                        _step_begin(
+                            session=session,
+                            job=job,
+                            stage="ingest",
+                            timeout_s=_step_timeout_for(session=session, stage="ingest"),
+                        )
+                        _log(
+                            job_id=job.job_id,
+                            project_id=job.project_id,
+                            stage="ingest",
+                            level="info",
+                            message="ingest started (waiting for source video)",
+                        )
+
                 # ---- Transcribe ----
                 if job.transcript is None:
                     job.stage = "speech_to_text"
@@ -531,6 +851,8 @@ class PipelineJobProcessor:
                     job.updated_at_ms = _now_ms()
                     session.add(job)
                     session.commit()
+
+                    _step_begin(session=session, job=job, stage="transcribe", timeout_s=_step_timeout_for(session=session, stage="transcribe"))
 
                     _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="transcribe started")
 
@@ -575,6 +897,7 @@ class PipelineJobProcessor:
                         duration_ms = self._default_duration_ms
 
                     with time_pipeline_step(project_id=job.project_id, task_id=job.job_id, step="speech_to_text"):
+                        obsidian_vault_path = get_app_setting(session, "obsidian_vault_path")
                         artifacts = run_real_transcribe(
                             project=project,
                             job_id=job.job_id,
@@ -582,7 +905,11 @@ class PipelineJobProcessor:
                             progress_cb=_progress_cb,
                             log_cb=_log_cb,
                             session=session,
+                            obsidian_vault_path=obsidian_vault_path,
                         )
+
+                    _step_check_timeout(session=session, job=job, stage="transcribe")
+                    _step_check_stop(session=session, job=job, stage="transcribe")
 
                     # If user canceled while transcribe was running, stop before persisting/continuing.
                     if _abort_if_canceled(session=session, job=job, project_id=job.project_id, stage="speech_to_text"):
@@ -602,6 +929,30 @@ class PipelineJobProcessor:
                     session.add(job)
                     session.commit()
 
+                    # Incremental artifact: write the transcript markdown as soon
+                    # as transcribe completes (best-effort; final auto-export
+                    # overwrites with the result-final version).
+                    try:
+                        from core.external.obsidian_exporter import write_stage_artifacts
+
+                        written = write_stage_artifacts(session, project=project, job=job, stage="transcribe")
+                        if written:
+                            _log(
+                                job_id=job.job_id,
+                                project_id=job.project_id,
+                                stage=job.stage,
+                                level="info",
+                                message=f"stage artifact transcribe ok files={len(written)}",
+                            )
+                    except Exception as e:
+                        _log(
+                            job_id=job.job_id,
+                            project_id=job.project_id,
+                            stage=job.stage,
+                            level="warning",
+                            message=f"stage artifact transcribe failed: {e}",
+                        )
+
                     _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="transcribe finished")
 
                     GLOBAL_JOB_EVENT_BUS.emit_state(
@@ -618,581 +969,739 @@ class PipelineJobProcessor:
                         message="progress=0.5",
                     )
 
+                    _step_succeed(session=session, job=job, stage="transcribe")
+
+                    # Source video is guaranteed to be ready once transcribe
+                    # (including the optional yt-dlp download) succeeded; make
+                    # sure the public ingest step reflects that.
+                    if _step_should_run(job, "ingest"):
+                        _step_succeed(session=session, job=job, stage="ingest")
+                        _log(
+                            job_id=job.job_id,
+                            project_id=job.project_id,
+                            stage="ingest",
+                            level="info",
+                            message="ingest succeeded (source video downloaded/reused)",
+                        )
+
                 # ---- Plan (LLM) ----
                 if _abort_if_canceled(session=session, job=job, project_id=job.project_id, stage=job.stage):
                     return
                 job.stage = "plan"
-                job.progress = max(job.progress or 0.0, 0.6)
-                job.updated_at_ms = _now_ms()
-                session.add(job)
-                session.commit()
 
-                _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="plan started")
-                GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="status=running")
-                GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.6")
-
-                llm_mode = (getattr(job, "llm_mode", None) or "backend").strip().lower()
-                if llm_mode == "external":
-                    external = getattr(job, "external_plan", None)
-                    if not isinstance(external, dict):
-                        # Release the worker slot and wait for an external plan submission.
-                        now_ms = _now_ms()
-                        job.status = "blocked"
-                        job.stage = "plan"
-                        job.progress = max(job.progress or 0.0, 0.6)
-                        job.claimed_by = None
-                        job.claim_token = None
-                        job.lease_expires_at_ms = None
-                        job.updated_at_ms = now_ms
-                        session.add(job)
-                        session.commit()
-
-                        _log(
-                            job_id=job.job_id,
-                            project_id=job.project_id,
-                            stage=job.stage,
-                            level="info",
-                            message="external plan required; job moved to blocked",
-                        )
-                        GLOBAL_JOB_EVENT_BUS.emit_state(
-                            job_id=job.job_id,
-                            project_id=job.project_id,
-                            stage=job.stage,
-                            message="status=blocked",
-                        )
-                        return
-
-                    plan = validate_plan(external)
-                    # Persist normalized plan for consistency.
-                    job.external_plan = plan
+                if _step_should_run(job, "analyze"):
+                    _step_begin(session=session, job=job, stage="analyze", timeout_s=_step_timeout_for(session=session, stage="analyze"))
+                    job.progress = max(job.progress or 0.0, 0.6)
                     job.updated_at_ms = _now_ms()
                     session.add(job)
                     session.commit()
-                else:
-                    transcript = job.transcript or {}
-                    # Long-video routing: generate chunk summaries first, then let plan stage consume summaries (reduce).
-                    segments_raw = transcript.get("segments") if isinstance(transcript, dict) else None
-                    seg_dicts = [s for s in segments_raw if isinstance(s, dict)] if isinstance(segments_raw, list) else []
-                    total_chars = 0
-                    for s in seg_dicts:
-                        t = s.get("text")
-                        if isinstance(t, str):
-                            total_chars += len(t)
 
-                    # Prefer project.duration_ms / transcript_meta.durationMs; fall back to segment endMs.
-                    duration_ms = project.duration_ms if isinstance(getattr(project, "duration_ms", None), int) and project.duration_ms else None
-                    if duration_ms is None:
-                        duration_ms = estimate_duration_ms(transcript=transcript, transcript_meta=job.transcript_meta)
+                    _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="plan started")
+                    GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="status=running")
+                    GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.6")
 
-                    use_long = should_use_long_video_path(duration_ms=duration_ms, segments=seg_dicts, total_chars=int(total_chars))
-                    chain_type = "long_video" if use_long else "short_video"
+                    llm_mode = (getattr(job, "llm_mode", None) or "backend").strip().lower()
+                    if llm_mode == "external":
+                        external = getattr(job, "external_plan", None)
+                        if not isinstance(external, dict):
+                            # Release the worker slot and wait for an external plan submission.
+                            now_ms = _now_ms()
+                            job.status = "blocked"
+                            job.stage = "plan"
+                            job.progress = max(job.progress or 0.0, 0.6)
+                            job.claimed_by = None
+                            job.claim_token = None
+                            job.lease_expires_at_ms = None
+                            job.updated_at_ms = now_ms
+                            session.add(job)
+                            session.commit()
 
-                    try:
-                        _persist_plan_chain_metadata(
-                            project_id=job.project_id,
-                            job_id=job.job_id,
-                            chain_type=chain_type,
-                            duration_ms=duration_ms,
-                            summaries_count=None,
-                        )
-                    except Exception:
-                        pass
-
-                    summaries: list[dict] | None = None
-
-                    def _generate_plan_with_reuse(*, summaries_in: list[dict] | None) -> dict:
-                        cached_blocks: list[dict] | None = None
-                        cached_plan = getattr(job, "external_plan", None)
-                        if isinstance(cached_plan, dict):
-                            cb = cached_plan.get("contentBlocks")
-                            if isinstance(cb, list) and cb:
-                                cached_blocks = cb
-
-                        def _persist_partial_content_blocks(payload: dict) -> None:
-                            cb2 = payload.get("contentBlocks") if isinstance(payload, dict) else None
-                            sv2 = payload.get("schemaVersion") if isinstance(payload, dict) and isinstance(payload.get("schemaVersion"), str) else "2026-02-06"
-                            if not isinstance(cb2, list) or not cb2:
-                                return
-                            try:
-                                job.external_plan = {
-                                    "schemaVersion": sv2,
-                                    "contentBlocks": cb2,
-                                    "mindmap": {"nodes": [], "edges": []},
-                                    "_partial": "content_blocks",
-                                }
-                                job.updated_at_ms = _now_ms()
-                                session.add(job)
-                                session.commit()
-                                _persist_plan_content_blocks_artifacts(project_id=job.project_id, job_id=job.job_id, payload=payload, chain_type=chain_type)
-                            except Exception:
-                                pass
-
-                        request_sequence = 0
-
-                        def _persist_request_event(event: dict) -> None:
-                            nonlocal request_sequence
-                            request_sequence += 1
-                            try:
-                                _persist_plan_request_event(
-                                    project_id=job.project_id,
-                                    job_id=job.job_id,
-                                    chain_type=chain_type,
-                                    event=event,
-                                    sequence=request_sequence,
-                                )
-                            except Exception:
-                                pass
-
-                        try:
-                            return generate_plan(
-                                transcript=transcript,
-                                summaries=summaries_in,
-                                output_language=getattr(job, "output_language", None),
-                                cached_content_blocks=cached_blocks,
-                                on_content_blocks_ready=_persist_partial_content_blocks,
-                                on_mindmap_ready=lambda payload: _persist_plan_artifacts(project_id=job.project_id, job_id=job.job_id, payload=payload, chain_type=chain_type),
-                                on_request_ready=_persist_request_event,
-                            )
-                        except AnalyzeError as exc:
-                            details = dict(exc.details or {})
-                            if details.get("task") in {"plan_mindmap", "plan_content_blocks", "plan"}:
-                                try:
-                                    _persist_plan_failure_trace(project_id=job.project_id, job_id=job.job_id, details=details, chain_type=chain_type)
-                                except Exception:
-                                    pass
-                            raise
-
-                    if use_long:
-                        job.stage = "chunk_summaries"
-                        job.progress = max(job.progress or 0.0, 0.55)
-                        job.updated_at_ms = _now_ms()
-                        session.add(job)
-                        session.commit()
-
-                        _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="chunk_summaries started")
-                        GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="status=running")
-                        GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.55")
-
-                        start_ts = time.perf_counter()
-                        summaries = None
-                        try:
-                            summaries = ensure_chunk_summaries(
-                                project_id=project.project_id,
+                            _log(
                                 job_id=job.job_id,
-                                transcript=transcript,
-                                transcript_meta=job.transcript_meta,
-                                output_language=getattr(job, "output_language", None),
-                                duration_ms=duration_ms,
-                            )
-                        finally:
-                            append_pipeline_timing(
                                 project_id=job.project_id,
-                                task_id=job.job_id,
-                                step="chunk_summaries",
-                                duration_ms=int(max(0.0, (time.perf_counter() - start_ts) * 1000.0)),
-                                status="ok",
+                                stage=job.stage,
+                                level="info",
+                                message="external plan required; job moved to blocked",
                             )
-
-                        try:
-                            _persist_plan_chain_metadata(
-                                project_id=job.project_id,
+                            GLOBAL_JOB_EVENT_BUS.emit_state(
                                 job_id=job.job_id,
-                                chain_type=chain_type,
-                                duration_ms=duration_ms,
-                                summaries_count=len(summaries or []),
-                            )
-                        except Exception:
-                            pass
-
-                        job.progress = max(job.progress or 0.0, 0.6)
-                        job.updated_at_ms = _now_ms()
-                        session.add(job)
-                        session.commit()
-                        _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message=f"chunk_summaries finished count={len(summaries or [])}")
-                        GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="chunk_summaries=ready")
-                        GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.6")
-
-                        # Switch back to plan stage for reduce.
-                        job.stage = "plan"
-                        job.updated_at_ms = _now_ms()
-                        session.add(job)
-                        session.commit()
-
-                        # IMPORTANT: When SSE is connected, the UI may rely on stage events rather than polling.
-                        # Emit a stage update so the progress page can reflect that we're now in plan.
-                        _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="plan started")
-                        GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="status=running")
-                        GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.6")
-
-                        with time_pipeline_step(project_id=job.project_id, task_id=job.job_id, step="plan"):
-                            plan = _generate_plan_with_reuse(summaries_in=summaries)
-                    else:
-                        try:
-                            _persist_plan_chain_metadata(
                                 project_id=job.project_id,
-                                job_id=job.job_id,
-                                chain_type=chain_type,
-                                duration_ms=duration_ms,
-                                summaries_count=0,
+                                stage=job.stage,
+                                message="status=blocked",
                             )
-                        except Exception:
-                            pass
+                            return
 
-                        with time_pipeline_step(project_id=job.project_id, task_id=job.job_id, step="plan"):
-                            plan = _generate_plan_with_reuse(summaries_in=None)
-
-                    # Cache the validated plan for resumability (avoid re-calling LLM if later stages fail).
-                    try:
+                        plan = validate_plan(external)
+                        # Persist normalized plan for consistency.
                         job.external_plan = plan
                         job.updated_at_ms = _now_ms()
                         session.add(job)
                         session.commit()
-                    except Exception:
-                        pass
+                    else:
+                        transcript = job.transcript or {}
+                        # Long-video routing: generate chunk summaries first, then let plan stage consume summaries (reduce).
+                        segments_raw = transcript.get("segments") if isinstance(transcript, dict) else None
+                        seg_dicts = [s for s in segments_raw if isinstance(s, dict)] if isinstance(segments_raw, list) else []
+                        total_chars = 0
+                        for s in seg_dicts:
+                            t = s.get("text")
+                            if isinstance(t, str):
+                                total_chars += len(t)
+
+                        # Prefer project.duration_ms / transcript_meta.durationMs; fall back to segment endMs.
+                        duration_ms = project.duration_ms if isinstance(getattr(project, "duration_ms", None), int) and project.duration_ms else None
+                        if duration_ms is None:
+                            duration_ms = estimate_duration_ms(transcript=transcript, transcript_meta=job.transcript_meta)
+
+                        use_long = should_use_long_video_path(duration_ms=duration_ms, segments=seg_dicts, total_chars=int(total_chars))
+                        chain_type = "long_video" if use_long else "short_video"
+
+                        try:
+                            _persist_plan_chain_metadata(
+                                project_id=job.project_id,
+                                job_id=job.job_id,
+                                chain_type=chain_type,
+                                duration_ms=duration_ms,
+                                summaries_count=None,
+                            )
+                        except Exception:
+                            pass
+
+                        summaries: list[dict] | None = None
+
+                        def _generate_plan_with_reuse(*, summaries_in: list[dict] | None, checkpoint: Callable[[], None] | None = None) -> dict:
+                            cached_blocks: list[dict] | None = None
+                            cached_plan = getattr(job, "external_plan", None)
+                            if isinstance(cached_plan, dict):
+                                cb = cached_plan.get("contentBlocks")
+                                if isinstance(cb, list) and cb:
+                                    cached_blocks = cb
+
+                            def _persist_partial_content_blocks(payload: dict) -> None:
+                                cb2 = payload.get("contentBlocks") if isinstance(payload, dict) else None
+                                sv2 = payload.get("schemaVersion") if isinstance(payload, dict) and isinstance(payload.get("schemaVersion"), str) else "2026-02-06"
+                                if not isinstance(cb2, list) or not cb2:
+                                    return
+                                try:
+                                    job.external_plan = {
+                                        "schemaVersion": sv2,
+                                        "contentBlocks": cb2,
+                                        "mindmap": {"nodes": [], "edges": []},
+                                        "_partial": "content_blocks",
+                                    }
+                                    job.updated_at_ms = _now_ms()
+                                    session.add(job)
+                                    session.commit()
+                                    _persist_plan_content_blocks_artifacts(project_id=job.project_id, job_id=job.job_id, payload=payload, chain_type=chain_type)
+                                except Exception:
+                                    pass
+
+                            request_sequence = 0
+
+                            def _persist_request_event(event: dict) -> None:
+                                nonlocal request_sequence
+                                request_sequence += 1
+                                try:
+                                    _persist_plan_request_event(
+                                        project_id=job.project_id,
+                                        job_id=job.job_id,
+                                        chain_type=chain_type,
+                                        event=event,
+                                        sequence=request_sequence,
+                                    )
+                                except Exception:
+                                    pass
+
+                            try:
+                                return generate_plan(
+                                    transcript=transcript,
+                                    summaries=summaries_in,
+                                    output_language=getattr(job, "output_language", None),
+                                    cached_content_blocks=cached_blocks,
+                                    on_content_blocks_ready=_persist_partial_content_blocks,
+                                    on_mindmap_ready=lambda payload: _persist_plan_artifacts(project_id=job.project_id, job_id=job.job_id, payload=payload, chain_type=chain_type),
+                                    on_request_ready=_persist_request_event,
+                                    checkpoint=checkpoint,
+                                )
+                            except AnalyzeError as exc:
+                                details = dict(exc.details or {})
+                                if details.get("task") in {"plan_mindmap", "plan_content_blocks", "plan"}:
+                                    try:
+                                        _persist_plan_failure_trace(project_id=job.project_id, job_id=job.job_id, details=details, chain_type=chain_type)
+                                    except Exception:
+                                        pass
+                                raise
+
+                        if use_long:
+                            job.stage = "chunk_summaries"
+                            job.progress = max(job.progress or 0.0, 0.55)
+                            job.updated_at_ms = _now_ms()
+                            session.add(job)
+                            session.commit()
+
+                            _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="chunk_summaries started")
+                            GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="status=running")
+                            GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.55")
+
+                            start_ts = time.perf_counter()
+                            summaries = None
+                            try:
+                                summaries = ensure_chunk_summaries(
+                                    project_id=project.project_id,
+                                    job_id=job.job_id,
+                                    transcript=transcript,
+                                    transcript_meta=job.transcript_meta,
+                                    output_language=getattr(job, "output_language", None),
+                                    duration_ms=duration_ms,
+                                )
+                                _step_check_timeout(session=session, job=job, stage="analyze")
+                                _step_check_stop(session=session, job=job, stage="analyze")
+                            finally:
+                                append_pipeline_timing(
+                                    project_id=job.project_id,
+                                    task_id=job.job_id,
+                                    step="chunk_summaries",
+                                    duration_ms=int(max(0.0, (time.perf_counter() - start_ts) * 1000.0)),
+                                    status="ok",
+                                )
+
+                            try:
+                                _persist_plan_chain_metadata(
+                                    project_id=job.project_id,
+                                    job_id=job.job_id,
+                                    chain_type=chain_type,
+                                    duration_ms=duration_ms,
+                                    summaries_count=len(summaries or []),
+                                )
+                            except Exception:
+                                pass
+
+                            job.progress = max(job.progress or 0.0, 0.6)
+                            job.updated_at_ms = _now_ms()
+                            session.add(job)
+                            session.commit()
+                            _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message=f"chunk_summaries finished count={len(summaries or [])}")
+                            GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="chunk_summaries=ready")
+                            GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.6")
+
+                            # Switch back to plan stage for reduce.
+                            job.stage = "plan"
+                            job.updated_at_ms = _now_ms()
+                            session.add(job)
+                            session.commit()
+
+                            # IMPORTANT: When SSE is connected, the UI may rely on stage events rather than polling.
+                            # Emit a stage update so the progress page can reflect that we're now in plan.
+                            _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="plan started")
+                            GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="status=running")
+                            GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.6")
+
+                            _step_check_timeout(session=session, job=job, stage="analyze")
+                            _step_check_stop(session=session, job=job, stage="analyze")
+                            with time_pipeline_step(project_id=job.project_id, task_id=job.job_id, step="plan"):
+                                plan = _generate_plan_with_reuse(
+                                    summaries_in=summaries,
+                                    checkpoint=lambda: (
+                                        _step_check_timeout(session=session, job=job, stage="analyze"),
+                                        _step_check_stop(session=session, job=job, stage="analyze"),
+                                    ),
+                                )
+                        else:
+                            try:
+                                _persist_plan_chain_metadata(
+                                    project_id=job.project_id,
+                                    job_id=job.job_id,
+                                    chain_type=chain_type,
+                                    duration_ms=duration_ms,
+                                    summaries_count=0,
+                                )
+                            except Exception:
+                                pass
+
+                            _step_check_timeout(session=session, job=job, stage="analyze")
+                            _step_check_stop(session=session, job=job, stage="analyze")
+                            with time_pipeline_step(project_id=job.project_id, task_id=job.job_id, step="plan"):
+                                plan = _generate_plan_with_reuse(
+                                    summaries_in=None,
+                                    checkpoint=lambda: (
+                                        _step_check_timeout(session=session, job=job, stage="analyze"),
+                                        _step_check_stop(session=session, job=job, stage="analyze"),
+                                    ),
+                                )
+
+                        # Cache the validated plan for resumability (avoid re-calling LLM if later stages fail).
+                        try:
+                            job.external_plan = plan
+                            job.updated_at_ms = _now_ms()
+                            session.add(job)
+                            session.commit()
+                        except Exception:
+                            pass
+
                 content_blocks = plan.get("contentBlocks") if isinstance(plan, dict) else None
                 mindmap = plan.get("mindmap") if isinstance(plan, dict) else None
                 if not isinstance(content_blocks, list) or not isinstance(mindmap, dict):
                     raise ValueError("plan output invalid")
 
-                # Recoverability anchor: persist a renderable Result snapshot right after plan.
-                # This allows users to inspect LLM output even if later stages fail (e.g., ffmpeg keyframes).
-                try:
-                    snapshot_asset_refs: list[dict] = []
-                    video_asset_id = _ensure_source_video_asset(session=session, project=project)
-                    if video_asset_id:
-                        snapshot_asset_refs.append({"assetId": video_asset_id, "kind": "video"})
+                    # Recoverability anchor: persist a renderable Result snapshot right after plan.
+                    # This allows users to inspect LLM output even if later stages fail (e.g., ffmpeg keyframes).
+                    try:
+                        snapshot_asset_refs: list[dict] = []
+                        video_asset_id = _ensure_source_video_asset(session=session, project=project)
+                        if video_asset_id:
+                            snapshot_asset_refs.append({"assetId": video_asset_id, "kind": "video"})
 
-                        with time_pipeline_step(project_id=job.project_id, task_id=job.job_id, step="assemble_result.snapshot"):
-                            result_id = assemble_result(
-                                session,
-                                project_id=project.project_id,
-                                content_blocks=content_blocks,
-                                mindmap=mindmap,
-                                asset_refs=snapshot_asset_refs,
-                                schema_version=plan.get("schemaVersion") if isinstance(plan.get("schemaVersion"), str) else "2026-02-06",
-                                pipeline_version=os.environ.get("PIPELINE_VERSION") or "0",
-                            )
-                    _log(
-                        job_id=job.job_id,
-                        project_id=job.project_id,
-                        stage=job.stage,
-                        level="info",
-                        message=f"result snapshot persisted result_id={result_id}",
-                    )
-                except Exception as e:
-                    # Non-fatal for the pipeline: if snapshot persistence fails, continue;
-                    # final assemble_result will still attempt to persist.
-                    _log(
-                        job_id=job.job_id,
-                        project_id=job.project_id,
-                        stage=job.stage,
-                        level="warning",
-                        message=f"result snapshot persist failed: {e}",
-                    )
-
-                job.progress = max(job.progress or 0.0, 0.9)
-                job.updated_at_ms = _now_ms()
-                session.add(job)
-                session.commit()
-
-                _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="plan finished")
-                GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="plan=ready")
-                GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.9")
-
-                # ---- Keyframes (plan-driven) ----
-                if _abort_if_canceled(session=session, job=job, project_id=job.project_id, stage=job.stage):
-                    return
-                job.stage = "keyframes"
-                job.progress = max(job.progress or 0.0, 0.96)
-                job.updated_at_ms = _now_ms()
-                session.add(job)
-                session.commit()
-
-                _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="extract_keyframes started")
-                GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="status=running")
-                GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.96")
-
-                times_ms: list[int] = []
-                for b in content_blocks:
-                    if not isinstance(b, dict):
-                        continue
-                    hls = b.get("highlights")
-                    if not isinstance(hls, list):
-                        continue
-                    for h in hls:
-                        if not isinstance(h, dict):
-                            continue
-                        kf_single = h.get("keyframe")
-                        if isinstance(kf_single, dict):
-                            tm = kf_single.get("timeMs")
-                            if isinstance(tm, int):
-                                times_ms.append(int(tm))
-
-                        kfs = h.get("keyframes")
-                        if isinstance(kfs, list):
-                            for kf in kfs:
-                                if not isinstance(kf, dict):
-                                    continue
-                                tm = kf.get("timeMs")
-                                if isinstance(tm, int):
-                                    times_ms.append(int(tm))
-
-                    with time_pipeline_step(project_id=job.project_id, task_id=job.job_id, step="keyframes.extract"):
-                        keyframes_artifacts = extract_keyframes_at_times(
-                            session=session,
-                            project=project,
-                            job_id=job.job_id,
-                            times_ms=times_ms,
-                            allow_skip_if_placeholder=True,
-                            transcript_meta=job.transcript_meta,
-                        )
-
-                if _abort_if_canceled(session=session, job=job, project_id=job.project_id, stage="keyframes"):
-                    return
-
-                # Backfill asset references into plan keyframes.
-                for b in content_blocks:
-                    if not isinstance(b, dict):
-                        continue
-                    hls = b.get("highlights")
-                    if not isinstance(hls, list):
-                        continue
-                    for h in hls:
-                        if not isinstance(h, dict):
-                            continue
-                        # Backfill the legacy single keyframe too (keep in sync with keyframes list).
-                        kf_single = h.get("keyframe")
-                        if isinstance(kf_single, dict):
-                            tm = kf_single.get("timeMs")
-                            if isinstance(tm, int):
-                                info = keyframes_artifacts.keyframes_by_time.get(int(tm))
-                                if isinstance(info, dict):
-                                    asset_id = info.get("assetId")
-                                    if isinstance(asset_id, str) and asset_id:
-                                        kf_single["assetId"] = asset_id
-                                        kf_single["contentUrl"] = f"/api/v1/assets/{asset_id}/content"
-
-                        kfs = h.get("keyframes")
-                        if not isinstance(kfs, list):
-                            continue
-                        for kf in kfs:
-                            if not isinstance(kf, dict):
-                                continue
-                            tm = kf.get("timeMs")
-                            if not isinstance(tm, int):
-                                continue
-                            info = keyframes_artifacts.keyframes_by_time.get(int(tm))
-                            if not isinstance(info, dict):
-                                continue
-                            asset_id = info.get("assetId")
-                            if isinstance(asset_id, str) and asset_id:
-                                kf["assetId"] = asset_id
-                                kf["contentUrl"] = f"/api/v1/assets/{asset_id}/content"
-
-                        # Keep legacy `keyframe` aligned with first keyframes[] item if present.
-                        if isinstance(h.get("keyframes"), list) and h.get("keyframes"):
-                            first = h.get("keyframes")[0]
-                            if isinstance(first, dict):
-                                h["keyframe"] = dict(first)
-
-                # ---- Optional: keyframe verify / fallback ----
-                verify_mode = get_verify_mode()
-                if verify_mode != "off":
-                    if _abort_if_canceled(session=session, job=job, project_id=job.project_id, stage=job.stage):
-                        return
-                    job.stage = "keyframe_verify"
-                    job.progress = max(job.progress or 0.0, 0.975)
-                    job.updated_at_ms = _now_ms()
-                    session.add(job)
-                    session.commit()
-
-                    _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message=f"keyframe_verify started mode={verify_mode}")
-                    if verify_mode == "multimodal" and not (os.environ.get("KEYFRAME_VERIFY_MODE") or "").strip():
+                            with time_pipeline_step(project_id=job.project_id, task_id=job.job_id, step="assemble_result.snapshot"):
+                                result_id = assemble_result(
+                                    session,
+                                    project_id=project.project_id,
+                                    content_blocks=content_blocks,
+                                    mindmap=mindmap,
+                                    asset_refs=snapshot_asset_refs,
+                                    schema_version=plan.get("schemaVersion") if isinstance(plan.get("schemaVersion"), str) else "2026-02-06",
+                                    pipeline_version=os.environ.get("PIPELINE_VERSION") or "0",
+                                )
                         _log(
                             job_id=job.job_id,
                             project_id=job.project_id,
                             stage=job.stage,
                             level="info",
-                            message="keyframe_verify default multimodal enabled; set KEYFRAME_VERIFY_MODE=off to disable or ocr for text-only models",
+                            message=f"result snapshot persisted result_id={result_id}",
                         )
-                    GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="status=running")
-                    GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.975")
-
-                    verify_duration_ms = project.duration_ms if isinstance(getattr(project, "duration_ms", None), int) and project.duration_ms else None
-                    if verify_duration_ms is None:
-                        verify_duration_ms = estimate_duration_ms(transcript=job.transcript or {}, transcript_meta=job.transcript_meta)
-                    budget = get_verify_budget(duration_ms=verify_duration_ms)
-                    verify_pass_state = VerifyPassState(requested_mode=verify_mode)
-                    start_ts = time.perf_counter()
-                    retry_times: list[int] = []
-                    scheduled_highlight_ids: list[str] = []
-                    initial_stats = None
-                    retry_stats = None
-                    try:
-                        retry_times, scheduled_highlight_ids, initial_stats = verify_keyframes_initial(
-                            session=session,
-                            project_id=job.project_id,
+                    except Exception as e:
+                        # Non-fatal for the pipeline: if snapshot persistence fails, continue;
+                        # final assemble_result will still attempt to persist.
+                        _log(
                             job_id=job.job_id,
-                            content_blocks=content_blocks,
-                            output_language=getattr(job, "output_language", None),
-                            mode=verify_mode,
-                            budget=budget,
-                            pass_state=verify_pass_state,
+                            project_id=job.project_id,
+                            stage=job.stage,
+                            level="warning",
+                            message=f"result snapshot persist failed: {e}",
                         )
 
-                        if retry_times:
-                            more = extract_keyframes_at_times(
+                    job.progress = max(job.progress or 0.0, 0.9)
+                    job.updated_at_ms = _now_ms()
+                    session.add(job)
+                    session.commit()
+
+                    # Incremental artifact: write summary + mindmap canvas as soon as
+                    # plan completes, so operators can inspect LLM output even if a
+                    # later stage (e.g. keyframes) fails. Best-effort; final
+                    # auto-export overwrites with the result-final version.
+                    try:
+                        from core.external.obsidian_exporter import write_stage_artifacts
+
+                        written = write_stage_artifacts(session, project=project, job=job, stage="plan")
+                        if written:
+                            _log(
+                                job_id=job.job_id,
+                                project_id=job.project_id,
+                                stage=job.stage,
+                                level="info",
+                                message=f"stage artifact plan ok files={len(written)}",
+                            )
+                    except Exception as e:
+                        _log(
+                            job_id=job.job_id,
+                            project_id=job.project_id,
+                            stage=job.stage,
+                            level="warning",
+                            message=f"stage artifact plan failed: {e}",
+                        )
+
+                    _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="plan finished")
+                    GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="plan=ready")
+                    GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.9")
+                    _step_succeed(session=session, job=job, stage="analyze")
+                else:
+                    _log(job_id=job.job_id, project_id=job.project_id, stage="plan", level="info", message="analyze skipped (already succeeded)")
+                    cached_plan = getattr(job, "external_plan", None)
+                    if not isinstance(cached_plan, dict) or not isinstance(cached_plan.get("contentBlocks"), list):
+                        raise ValueError("analyze step succeeded but plan cache missing")
+                    plan = cached_plan
+
+                # ---- Keyframes (plan-driven) ----
+
+                if _step_should_run(job, "extract_keyframes"):
+                    _step_begin(session=session, job=job, stage="extract_keyframes", timeout_s=_step_timeout_for(session=session, stage="extract_keyframes"))
+                    if _abort_if_canceled(session=session, job=job, project_id=job.project_id, stage=job.stage):
+                        return
+                    job.stage = "keyframes"
+                    job.progress = max(job.progress or 0.0, 0.96)
+                    job.updated_at_ms = _now_ms()
+                    session.add(job)
+                    session.commit()
+
+                    _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="extract_keyframes started")
+                    GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="status=running")
+                    GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.96")
+
+                    times_ms: list[int] = []
+                    for b in content_blocks:
+                        if not isinstance(b, dict):
+                            continue
+                        hls = b.get("highlights")
+                        if not isinstance(hls, list):
+                            continue
+                        for h in hls:
+                            if not isinstance(h, dict):
+                                continue
+                            kf_single = h.get("keyframe")
+                            if isinstance(kf_single, dict):
+                                tm = kf_single.get("timeMs")
+                                if isinstance(tm, int):
+                                    times_ms.append(int(tm))
+
+                            kfs = h.get("keyframes")
+                            if isinstance(kfs, list):
+                                for kf in kfs:
+                                    if not isinstance(kf, dict):
+                                        continue
+                                    tm = kf.get("timeMs")
+                                    if isinstance(tm, int):
+                                        times_ms.append(int(tm))
+
+                        with time_pipeline_step(project_id=job.project_id, task_id=job.job_id, step="keyframes.extract"):
+                            keyframes_artifacts = extract_keyframes_at_times(
                                 session=session,
                                 project=project,
                                 job_id=job.job_id,
-                                times_ms=retry_times,
+                                times_ms=times_ms,
                                 allow_skip_if_placeholder=True,
                                 transcript_meta=job.transcript_meta,
                             )
+                            _step_check_timeout(session=session, job=job, stage="extract_keyframes")
+                            _step_check_stop(session=session, job=job, stage="extract_keyframes")
 
-                            keyframes_artifacts.asset_refs.extend(list(more.asset_refs or []))
-                            keyframes_artifacts.keyframes_by_time.update(dict(more.keyframes_by_time or {}))
+                    if _abort_if_canceled(session=session, job=job, project_id=job.project_id, stage="keyframes"):
+                        return
 
-                            for b in content_blocks:
-                                if not isinstance(b, dict):
-                                    continue
-                                hls = b.get("highlights")
-                                if not isinstance(hls, list):
-                                    continue
-                                for h in hls:
-                                    if not isinstance(h, dict):
-                                        continue
-                                    kfs = h.get("keyframes")
-                                    if not isinstance(kfs, list):
-                                        continue
-                                    for kf in kfs:
-                                        if not isinstance(kf, dict):
-                                            continue
-                                        tm = kf.get("timeMs")
-                                        if not isinstance(tm, int):
-                                            continue
-                                        info = keyframes_artifacts.keyframes_by_time.get(int(tm))
-                                        if not isinstance(info, dict):
-                                            continue
+                    # Backfill asset references into plan keyframes.
+                    for b in content_blocks:
+                        if not isinstance(b, dict):
+                            continue
+                        hls = b.get("highlights")
+                        if not isinstance(hls, list):
+                            continue
+                        for h in hls:
+                            if not isinstance(h, dict):
+                                continue
+                            # Backfill the legacy single keyframe too (keep in sync with keyframes list).
+                            kf_single = h.get("keyframe")
+                            if isinstance(kf_single, dict):
+                                tm = kf_single.get("timeMs")
+                                if isinstance(tm, int):
+                                    info = keyframes_artifacts.keyframes_by_time.get(int(tm))
+                                    if isinstance(info, dict):
                                         asset_id = info.get("assetId")
                                         if isinstance(asset_id, str) and asset_id:
-                                            kf["assetId"] = asset_id
-                                            kf["contentUrl"] = f"/api/v1/assets/{asset_id}/content"
-                                    if isinstance(h.get("keyframes"), list) and h.get("keyframes"):
-                                        first = h.get("keyframes")[0]
-                                        if isinstance(first, dict):
-                                            h["keyframe"] = dict(first)
+                                            kf_single["assetId"] = asset_id
+                                            kf_single["contentUrl"] = f"/api/v1/assets/{asset_id}/content"
 
-                            eligible_ids = drop_retried_highlights_missing_asset(
-                                content_blocks=content_blocks,
-                                scheduled_highlight_ids=scheduled_highlight_ids,
-                                project_id=job.project_id,
+                            kfs = h.get("keyframes")
+                            if not isinstance(kfs, list):
+                                continue
+                            for kf in kfs:
+                                if not isinstance(kf, dict):
+                                    continue
+                                tm = kf.get("timeMs")
+                                if not isinstance(tm, int):
+                                    continue
+                                info = keyframes_artifacts.keyframes_by_time.get(int(tm))
+                                if not isinstance(info, dict):
+                                    continue
+                                asset_id = info.get("assetId")
+                                if isinstance(asset_id, str) and asset_id:
+                                    kf["assetId"] = asset_id
+                                    kf["contentUrl"] = f"/api/v1/assets/{asset_id}/content"
+
+                            # Keep legacy `keyframe` aligned with first keyframes[] item if present.
+                            if isinstance(h.get("keyframes"), list) and h.get("keyframes"):
+                                first = h.get("keyframes")[0]
+                                if isinstance(first, dict):
+                                    h["keyframe"] = dict(first)
+
+                    # ---- Optional: keyframe verify / fallback ----
+                    verify_mode = get_verify_mode()
+                    if verify_mode != "off":
+                        if _abort_if_canceled(session=session, job=job, project_id=job.project_id, stage=job.stage):
+                            return
+                        job.stage = "keyframe_verify"
+                        job.progress = max(job.progress or 0.0, 0.975)
+                        job.updated_at_ms = _now_ms()
+                        session.add(job)
+                        session.commit()
+
+                        _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message=f"keyframe_verify started mode={verify_mode}")
+                        if verify_mode == "multimodal" and not (os.environ.get("KEYFRAME_VERIFY_MODE") or "").strip():
+                            _log(
                                 job_id=job.job_id,
-                                mode=verify_mode,
+                                project_id=job.project_id,
+                                stage=job.stage,
+                                level="info",
+                                message="keyframe_verify default multimodal enabled; set KEYFRAME_VERIFY_MODE=off to disable or ocr for text-only models",
                             )
-                            retry_stats = verify_keyframes_after_retry(
+                        GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="status=running")
+                        GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.975")
+
+                        verify_duration_ms = project.duration_ms if isinstance(getattr(project, "duration_ms", None), int) and project.duration_ms else None
+                        if verify_duration_ms is None:
+                            verify_duration_ms = estimate_duration_ms(transcript=job.transcript or {}, transcript_meta=job.transcript_meta)
+                        budget = get_verify_budget(duration_ms=verify_duration_ms)
+                        verify_pass_state = VerifyPassState(requested_mode=verify_mode)
+                        start_ts = time.perf_counter()
+                        retry_times: list[int] = []
+                        scheduled_highlight_ids: list[str] = []
+                        initial_stats = None
+                        retry_stats = None
+                        try:
+                            retry_times, scheduled_highlight_ids, initial_stats = verify_keyframes_initial(
                                 session=session,
                                 project_id=job.project_id,
                                 job_id=job.job_id,
                                 content_blocks=content_blocks,
                                 output_language=getattr(job, "output_language", None),
                                 mode=verify_mode,
-                                retried_highlight_ids=eligible_ids,
                                 budget=budget,
-                                verify_used_job=initial_stats.verify_used_job if initial_stats else 0,
                                 pass_state=verify_pass_state,
                             )
-                    finally:
-                        append_pipeline_timing(
-                            project_id=job.project_id,
-                            task_id=job.job_id,
-                            step="keyframe_verify",
-                            duration_ms=int(max(0.0, (time.perf_counter() - start_ts) * 1000.0)),
-                            status="ok",
+
+                            if retry_times:
+                                more = extract_keyframes_at_times(
+                                    session=session,
+                                    project=project,
+                                    job_id=job.job_id,
+                                    times_ms=retry_times,
+                                    allow_skip_if_placeholder=True,
+                                    transcript_meta=job.transcript_meta,
+                                )
+
+                                keyframes_artifacts.asset_refs.extend(list(more.asset_refs or []))
+                                keyframes_artifacts.keyframes_by_time.update(dict(more.keyframes_by_time or {}))
+
+                                for b in content_blocks:
+                                    if not isinstance(b, dict):
+                                        continue
+                                    hls = b.get("highlights")
+                                    if not isinstance(hls, list):
+                                        continue
+                                    for h in hls:
+                                        if not isinstance(h, dict):
+                                            continue
+                                        kfs = h.get("keyframes")
+                                        if not isinstance(kfs, list):
+                                            continue
+                                        for kf in kfs:
+                                            if not isinstance(kf, dict):
+                                                continue
+                                            tm = kf.get("timeMs")
+                                            if not isinstance(tm, int):
+                                                continue
+                                            info = keyframes_artifacts.keyframes_by_time.get(int(tm))
+                                            if not isinstance(info, dict):
+                                                continue
+                                            asset_id = info.get("assetId")
+                                            if isinstance(asset_id, str) and asset_id:
+                                                kf["assetId"] = asset_id
+                                                kf["contentUrl"] = f"/api/v1/assets/{asset_id}/content"
+                                        if isinstance(h.get("keyframes"), list) and h.get("keyframes"):
+                                            first = h.get("keyframes")[0]
+                                            if isinstance(first, dict):
+                                                h["keyframe"] = dict(first)
+
+                                eligible_ids = drop_retried_highlights_missing_asset(
+                                    content_blocks=content_blocks,
+                                    scheduled_highlight_ids=scheduled_highlight_ids,
+                                    project_id=job.project_id,
+                                    job_id=job.job_id,
+                                    mode=verify_mode,
+                                )
+                                retry_stats = verify_keyframes_after_retry(
+                                    session=session,
+                                    project_id=job.project_id,
+                                    job_id=job.job_id,
+                                    content_blocks=content_blocks,
+                                    output_language=getattr(job, "output_language", None),
+                                    mode=verify_mode,
+                                    retried_highlight_ids=eligible_ids,
+                                    budget=budget,
+                                    verify_used_job=initial_stats.verify_used_job if initial_stats else 0,
+                                    pass_state=verify_pass_state,
+                                )
+                        finally:
+                            append_pipeline_timing(
+                                project_id=job.project_id,
+                                task_id=job.job_id,
+                                step="keyframe_verify",
+                                duration_ms=int(max(0.0, (time.perf_counter() - start_ts) * 1000.0)),
+                                status="ok",
+                            )
+
+                        _step_check_timeout(session=session, job=job, stage="extract_keyframes")
+                        _step_check_stop(session=session, job=job, stage="extract_keyframes")
+                        verified_count = initial_stats.verified_count if initial_stats else 0
+                        dropped_count = (initial_stats.dropped_count if initial_stats else 0) + (
+                            retry_stats.retried_dropped_count if retry_stats else 0
                         )
+                        retried_kept = retry_stats.retried_kept_count if retry_stats else 0
+                        retried_dropped = retry_stats.retried_dropped_count if retry_stats else 0
 
-                    verified_count = initial_stats.verified_count if initial_stats else 0
-                    dropped_count = (initial_stats.dropped_count if initial_stats else 0) + (
-                        retry_stats.retried_dropped_count if retry_stats else 0
-                    )
-                    retried_kept = retry_stats.retried_kept_count if retry_stats else 0
-                    retried_dropped = retry_stats.retried_dropped_count if retry_stats else 0
+                        job.progress = max(job.progress or 0.0, 0.98)
+                        job.updated_at_ms = _now_ms()
+                        session.add(job)
+                        session.commit()
 
-                    job.progress = max(job.progress or 0.0, 0.98)
+                        _log(
+                            job_id=job.job_id,
+                            project_id=job.project_id,
+                            stage=job.stage,
+                            level="info",
+                            message=(
+                                f"keyframe_verify finished verified={verified_count} dropped={dropped_count} "
+                                f"retry_scheduled={len(retry_times)} retried_kept={retried_kept} retried_dropped={retried_dropped} "
+                                f"vision_unavailable={verify_pass_state.vision_unavailable}"
+                            ),
+                        )
+                        GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="keyframe_verify=done")
+                        GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.98")
+                    _step_succeed(session=session, job=job, stage="extract_keyframes")
+                else:
+                    _log(job_id=job.job_id, project_id=job.project_id, stage="keyframes", level="info", message="extract_keyframes skipped (already succeeded)")
+                    keyframes_artifacts = type("_KeyframeArtifacts", (), {
+                        "asset_refs": _collect_plan_asset_refs(plan),
+                        "keyframes_by_time": {},
+                    })()
+
+                # ---- Assemble Result ----
+
+                if _step_should_run(job, "assemble_result"):
+                    _step_begin(session=session, job=job, stage="assemble_result", timeout_s=_step_timeout_for(session=session, stage="assemble_result"))
+                    if _abort_if_canceled(session=session, job=job, project_id=job.project_id, stage=job.stage):
+                        return
+                    job.stage = "assemble_result"
+                    job.progress = max(job.progress or 0.0, 0.99)
                     job.updated_at_ms = _now_ms()
                     session.add(job)
                     session.commit()
 
-                    _log(
-                        job_id=job.job_id,
-                        project_id=job.project_id,
-                        stage=job.stage,
-                        level="info",
-                        message=(
-                            f"keyframe_verify finished verified={verified_count} dropped={dropped_count} "
-                            f"retry_scheduled={len(retry_times)} retried_kept={retried_kept} retried_dropped={retried_dropped} "
-                            f"vision_unavailable={verify_pass_state.vision_unavailable}"
-                        ),
-                    )
-                    GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="keyframe_verify=done")
-                    GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.98")
+                    _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="assemble_result started")
+                    GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="status=running")
+                    GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.99")
 
-                # ---- Assemble Result ----
-                if _abort_if_canceled(session=session, job=job, project_id=job.project_id, stage=job.stage):
-                    return
-                job.stage = "assemble_result"
-                job.progress = max(job.progress or 0.0, 0.99)
-                job.updated_at_ms = _now_ms()
+                    # Provide a playable source video asset to the frontend.
+                    # This is derived from project.source_path (downloaded via yt-dlp for URL sources).
+                    asset_refs = list(keyframes_artifacts.asset_refs or [])
+                    video_asset_id = _ensure_source_video_asset(session=session, project=project)
+                    if video_asset_id:
+                        asset_refs.insert(0, {"assetId": video_asset_id, "kind": "video"})
+
+                    # Finalize: update the existing snapshot Result (if present), else create a new one.
+                    if result_id:
+                        row = session.get(Result, result_id)
+                        if row is None:
+                            result_id = None
+
+                    if result_id:
+                        row = session.get(Result, result_id)
+                        if row is None:
+                            raise AssembleResultError("result_not_found", "Result does not exist")
+
+                        now_ms = _now_ms()
+                        row.content_blocks = content_blocks
+                        row.mindmap = mindmap
+                        row.asset_refs = asset_refs or []
+                        row.updated_at_ms = now_ms
+                        flag_modified(row, "content_blocks")
+                        flag_modified(row, "mindmap")
+                        flag_modified(row, "asset_refs")
+                        project.latest_result_id = result_id
+                        project.updated_at_ms = now_ms
+                        session.add(project)
+                        session.commit()
+                    else:
+                            with time_pipeline_step(project_id=job.project_id, task_id=job.job_id, step="assemble_result.final"):
+                                assemble_result(
+                                    session,
+                                    project_id=project.project_id,
+                                    content_blocks=content_blocks,
+                                    mindmap=mindmap,
+                                    asset_refs=asset_refs,
+                                    schema_version=plan.get("schemaVersion") if isinstance(plan.get("schemaVersion"), str) else "2026-02-06",
+                                    pipeline_version=os.environ.get("PIPELINE_VERSION") or "0",
+                                )
+
+                    _step_check_timeout(session=session, job=job, stage="assemble_result")
+                    _step_check_stop(session=session, job=job, stage="assemble_result")
+                    _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="assemble_result finished")
+                    _step_succeed(session=session, job=job, stage="assemble_result")
+                else:
+                    _log(job_id=job.job_id, project_id=job.project_id, stage="assemble_result", level="info", message="assemble_result skipped (already succeeded)")
+
+            except StepTimeoutError as e:
+                error = {
+                    "code": ErrorCode.JOB_STAGE_FAILED,
+                    "message": f"step timeout after {int(e.timeout_s)}s",
+                    "details": {"reason": "timeout", "stage": e.stage},
+                }
+                _step_fail(session=session, job=job, stage=e.stage, error=error, timeout=True)
+                mark_job_failed(session, job_id=job.job_id, now_ms=_now_ms(), error=error)
+                session.commit()
+
+                GLOBAL_JOB_EVENT_BUS.emit_state(
+                    job_id=job.job_id,
+                    project_id=job.project_id,
+                    stage=job.stage,
+                    message="status=failed",
+                )
+
+                _log(
+                    job_id=job.job_id,
+                    project_id=job.project_id,
+                    stage=job.stage,
+                    level="error",
+                    message=f"job failed due to step timeout stage={e.stage} timeout_s={int(e.timeout_s)}",
+                )
+                return
+
+            except StepStoppedError as e:
+                # User requested stopping this running step. Clear the pending
+                # stop flag, mark the step failed (reason=stopped_by_user) and
+                # fail the job so the step card shows a red X with a Retry
+                # button. Downstream artifacts already produced are kept; a
+                # rerun of this step (and downstream) regenerates them.
+                error = {
+                    "code": ErrorCode.JOB_STAGE_FAILED,
+                    "message": "step stopped by user",
+                    "details": {"reason": "stopped_by_user", "stage": e.stage},
+                }
+                steps = dict(job.steps) if isinstance(job.steps, dict) else {}
+                rec = steps.get(e.stage)
+                if isinstance(rec, dict):
+                    rec.pop("stopRequested", None)
+                job.steps = steps
+                flag_modified(job, "steps")
                 session.add(job)
                 session.commit()
 
-                _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="assemble_result started")
-                GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="status=running")
-                GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.99")
+                _step_fail(session=session, job=job, stage=e.stage, error=error)
+                mark_job_failed(session, job_id=job.job_id, now_ms=_now_ms(), error=error)
+                session.commit()
 
-                # Provide a playable source video asset to the frontend.
-                # This is derived from project.source_path (downloaded via yt-dlp for URL sources).
-                asset_refs = list(keyframes_artifacts.asset_refs or [])
-                video_asset_id = _ensure_source_video_asset(session=session, project=project)
-                if video_asset_id:
-                    asset_refs.insert(0, {"assetId": video_asset_id, "kind": "video"})
+                GLOBAL_JOB_EVENT_BUS.emit_state(
+                    job_id=job.job_id,
+                    project_id=job.project_id,
+                    stage=job.stage,
+                    message="status=failed",
+                )
 
-                # Finalize: update the existing snapshot Result (if present), else create a new one.
-                if result_id:
-                    row = session.get(Result, result_id)
-                    if row is None:
-                        result_id = None
-
-                if result_id:
-                    row = session.get(Result, result_id)
-                    if row is None:
-                        raise AssembleResultError("result_not_found", "Result does not exist")
-
-                    now_ms = _now_ms()
-                    row.content_blocks = content_blocks
-                    row.mindmap = mindmap
-                    row.asset_refs = asset_refs or []
-                    row.updated_at_ms = now_ms
-                    flag_modified(row, "content_blocks")
-                    flag_modified(row, "mindmap")
-                    flag_modified(row, "asset_refs")
-                    project.latest_result_id = result_id
-                    project.updated_at_ms = now_ms
-                    session.add(project)
-                    session.commit()
-                else:
-                        with time_pipeline_step(project_id=job.project_id, task_id=job.job_id, step="assemble_result.final"):
-                            assemble_result(
-                                session,
-                                project_id=project.project_id,
-                                content_blocks=content_blocks,
-                                mindmap=mindmap,
-                                asset_refs=asset_refs,
-                                schema_version=plan.get("schemaVersion") if isinstance(plan.get("schemaVersion"), str) else "2026-02-06",
-                                pipeline_version=os.environ.get("PIPELINE_VERSION") or "0",
-                            )
-
-                _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="assemble_result finished")
+                _log(
+                    job_id=job.job_id,
+                    project_id=job.project_id,
+                    stage=job.stage,
+                    level="info",
+                    message=f"job failed because step was stopped by user stage={e.stage}",
+                )
+                return
 
             except ValueError as e:
                 error = (
@@ -1206,6 +1715,7 @@ class PipelineJobProcessor:
                         "details": {"reason": "invalid_input"},
                     }
                 )
+                _step_fail(session=session, job=job, stage=_public_stage_for(job.stage), error=error)
                 mark_job_failed(session, job_id=job.job_id, now_ms=_now_ms(), error=error)
                 session.commit()
 
@@ -1238,6 +1748,7 @@ class PipelineJobProcessor:
                     error = e.to_error()
                 else:
                     error = {"code": ErrorCode.JOB_STAGE_FAILED, "message": str(e), "details": {"reason": "unexpected"}}
+                _step_fail(session=session, job=job, stage=_public_stage_for(job.stage), error=error)
                 mark_job_failed(session, job_id=job.job_id, now_ms=_now_ms(), error=error)
                 session.commit()
 
@@ -1272,12 +1783,46 @@ class PipelineJobProcessor:
                 j.claimed_by = None
                 j.claim_token = None
                 j.updated_at_ms = _now_ms()
+                _normalize_running_steps_for_terminal_status(
+                    job=j,
+                    final_status="failed",
+                    now_ms=_now_ms(),
+                )
                 session.add(j)
                 session.commit()
                 return
 
             mark_job_succeeded(session, job_id=job_id, now_ms=_now_ms())
             session.commit()
+
+            # Auto-export transcript + AI summary to the Obsidian vault.
+            # Best-effort: an export failure must never fail the job.
+            try:
+                project_row = session.get(Project, project_id)
+                if project_row is not None and getattr(project_row, "latest_result_id", None):
+                    from core.external.obsidian_exporter import auto_export_analysis_to_obsidian
+
+                    exported = auto_export_analysis_to_obsidian(
+                        session,
+                        project=project_row,
+                        job=j,
+                    )
+                    if exported:
+                        _log(
+                            job_id=job_id,
+                            project_id=project_id,
+                            stage="assemble_result",
+                            level="info",
+                            message=f"obsidian auto-export ok files={exported}",
+                        )
+            except Exception as e:  # pragma: no cover - best-effort
+                _log(
+                    job_id=job_id,
+                    project_id=project_id,
+                    stage="assemble_result",
+                    level="warning",
+                    message=f"obsidian auto-export failed: {e}",
+                )
 
         GLOBAL_JOB_EVENT_BUS.emit_state(
             job_id=job_id,

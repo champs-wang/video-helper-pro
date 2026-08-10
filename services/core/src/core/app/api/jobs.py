@@ -12,11 +12,12 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from starlette.datastructures import UploadFile
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from core.contracts.error_codes import ErrorCode
 from core.contracts.error_envelope import build_error_envelope
 from core.contracts.progress import normalize_progress
-from core.contracts.stages import PublicStage, to_public_stage
+from core.contracts.stages import PUBLIC_STAGES_ORDER, PublicStage, to_public_stage
 from core.app.sse.event_bus import GLOBAL_JOB_EVENT_BUS
 from core.app.metadata.video_metadata import MetadataError, extract_video_metadata
 from core.db.repositories.llm_settings import get_llm_active, get_llm_provider_secret_ciphertext, get_custom_provider
@@ -30,7 +31,14 @@ from core.db.session import get_db_session
 from core.llm.active_test import LLMActiveTestError, run_llm_connectivity_test
 from core.llm.catalog import find_provider, resolve_runtime_model_name
 from core.llm.secrets_crypto import decrypt_api_key
-from core.schemas.jobs import CreateJobRequest, JobCreatedDTO, JobDTO, ResumeProjectJobRequest
+from core.schemas.jobs import (
+    CreateJobRequest,
+    JobCreatedDTO,
+    JobDTO,
+    JobStepDTO,
+    RerunStepRequest,
+    ResumeProjectJobRequest,
+)
 from core.schemas.logs import JobLogsPageDTO, LogItemDTO
 from core.app.logs.job_logs import read_job_logs_page
 from core.app.logs.pipeline_timings import time_pipeline_step
@@ -266,6 +274,13 @@ def _env_int(name: str, default: int) -> int:
 		return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+	raw = _env_str(name)
+	if raw is None:
+		return default
+	return raw.lower() not in {"0", "false", "off", "no", "disabled"}
+
+
 def _normalize_model_id(model: str) -> str:
 	"""Keep consistent with pipeline LLM normalization."""
 
@@ -368,7 +383,7 @@ async def _llm_preflight_or_error(request: Request, session: Session) -> JSONRes
 	# Keep job creation fast even if operator sets a large timeout for full requests.
 	env_timeout_s = float(max(1, _env_int("LLM_TIMEOUT_S", 360)))
 	# Some providers have slow first-byte latency; allow override for smoke/ops.
-	preflight_cap_s = float(max(1, _env_int("LLM_PREFLIGHT_TIMEOUT_S", 45)))
+	preflight_cap_s = float(max(1, _env_int("LLM_PREFLIGHT_TIMEOUT_S", 60)))
 	timeout_s = min(preflight_cap_s, env_timeout_s)
 
 	try:
@@ -510,7 +525,7 @@ async def create_job(request: Request, session: Session = Depends(get_db_session
 		# New UX: when client omits sourceType, we best-effort validate if yt-dlp supports the URL.
 		# If probe is inconclusive (blocked/timeout), we still accept and let the worker handle it.
 		if not source_type_from_client:
-			supported, details = probe_url_support(url=req.sourceUrl, timeout_s=float(max(1, _env_int("YTDLP_PROBE_TIMEOUT_S", 6))))
+			supported, details = probe_url_support(url=req.sourceUrl, timeout_s=float(max(1, _env_int("YTDLP_PROBE_TIMEOUT_S", 5))))
 			if supported is False:
 				return JSONResponse(
 					status_code=400,
@@ -522,7 +537,7 @@ async def create_job(request: Request, session: Session = Depends(get_db_session
 					),
 				)
 
-		if llm_mode != "external":
+		if llm_mode != "external" and _env_bool("LLM_PREFLIGHT_ENABLED", False):
 			preflight = await _llm_preflight_or_error(request, session)
 			if preflight is not None:
 				return preflight
@@ -695,7 +710,7 @@ async def create_job(request: Request, session: Session = Depends(get_db_session
 				),
 			)
 
-		if llm_mode != "external":
+		if llm_mode != "external" and _env_bool("LLM_PREFLIGHT_ENABLED", False):
 			preflight = await _llm_preflight_or_error(request, session)
 			if preflight is not None:
 				return preflight
@@ -817,6 +832,26 @@ def _safe_progress(value: float | int | None) -> float | None:
 
 
 def _job_to_dto(job: Job) -> JobDTO:
+	steps_dto: list[JobStepDTO] | None = None
+	raw_steps = job.steps if isinstance(job.steps, dict) else {}
+	if raw_steps:
+		steps_dto = []
+		for pub in PUBLIC_STAGES_ORDER:
+			raw = raw_steps.get(pub.value)
+			if not isinstance(raw, dict):
+				continue
+			steps_dto.append(
+				JobStepDTO(
+					stage=pub,
+					status=raw.get("status", "pending"),
+					startedAtMs=raw.get("startedAtMs"),
+					finishedAtMs=raw.get("finishedAtMs"),
+					durationMs=raw.get("durationMs"),
+					timeoutS=raw.get("timeoutS"),
+					error=raw.get("error"),
+					attempt=int(raw.get("attempt", 0) or 0),
+				)
+			)
 	return JobDTO(
 		jobId=job.job_id,
 		projectId=job.project_id,
@@ -829,6 +864,7 @@ def _job_to_dto(job: Job) -> JobDTO:
 		startedAtMs=job.started_at_ms,
 		finishedAtMs=job.finished_at_ms,
 		updatedAtMs=job.updated_at_ms,
+		steps=steps_dto,
 	)
 
 
@@ -1628,6 +1664,26 @@ def retry_job(jobId: str, request: Request, session: Session = Depends(get_db_se
 	job.lease_expires_at_ms = None
 	job.finished_at_ms = None
 	job.updated_at_ms = now_ms
+
+	# Full retry: clear stale pipeline artifacts so the worker regenerates the
+	# transcript and the plan (MD + mindmap) instead of reusing previous output.
+	job.transcript = None
+	job.transcript_ref = None
+	job.transcript_meta = None
+	job.audio_ref = None
+	job.external_plan = None
+	# Restart from the first stage; also signals the worker to skip artifact
+	# recovery (see worker_loop._recover_artifacts).
+	job.stage = "ingest"
+
+	# project.source_path is a Project-level field; clear it for URL projects so
+	# plan_media_source re-downloads the media instead of reusing the old video.
+	project = session.get(Project, job.project_id)
+	if project is not None and (project.source_type or "").strip().lower() not in {"upload"}:
+		project.source_path = None
+		project.updated_at_ms = now_ms
+		session.add(project)
+
 	# If this was an external-plan blocked job without a submitted plan, allow backend LLM to proceed.
 	if (getattr(job, "llm_mode", None) or "backend").strip().lower() == "external" and not isinstance(getattr(job, "external_plan", None), dict):
 		job.llm_mode = "backend"
@@ -1645,6 +1701,242 @@ def retry_job(jobId: str, request: Request, session: Session = Depends(get_db_se
 	)
 
 	return _job_to_dto(job)
+
+
+def _reset_steps_for_rerun(job: Job, target: PublicStage) -> dict:
+	"""Reset the target step and all downstream steps to pending.
+
+	Upstream (already succeeded) steps are preserved so the worker can reuse
+	their artifacts.  Attempt is preserved here; _step_begin() increments it
+	when the worker actually starts processing the step.
+	"""
+	steps = dict(job.steps) if isinstance(job.steps, dict) else {}
+	order = [s.value for s in PUBLIC_STAGES_ORDER]
+	try:
+		target_idx = order.index(target.value)
+	except ValueError:
+		target_idx = len(order)
+	for st in order:
+		cur = steps.get(st)
+		cur = dict(cur) if isinstance(cur, dict) else {}
+		idx = order.index(st)
+		if idx >= target_idx:
+			steps[st] = {
+				"status": "pending",
+				"startedAtMs": None,
+				"finishedAtMs": None,
+				"durationMs": None,
+				"error": None,
+				"attempt": int(cur.get("attempt", 0) or 0),
+			}
+		else:
+			steps[st] = cur
+	return steps
+
+
+@router.post("/jobs/{jobId}/steps/rerun", response_model=JobDTO)
+def rerun_job_step(jobId: str, request: Request, payload: RerunStepRequest, session: Session = Depends(get_db_session)):
+	"""Rerun a single pipeline step (public stage) plus its downstream steps.
+
+	Upstream steps that already succeeded are left untouched (their artifacts
+	remain valid); only the requested step and everything after it is reset to
+	pending and re-queued.  This allows re-generating one step without rerunning
+	the whole job.
+	"""
+	try:
+		uuid.UUID(jobId)
+	except ValueError:
+		return JSONResponse(
+			status_code=400,
+			content=build_error_envelope(
+				code=ErrorCode.VALIDATION_ERROR,
+				message="Invalid jobId",
+				details={"jobId": jobId},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	target = payload.stage
+	if isinstance(target, PublicStage):
+		pass
+	elif str(target) in {s.value for s in PublicStage}:
+		target = PublicStage(str(target))
+	else:
+		return JSONResponse(
+			status_code=400,
+			content=build_error_envelope(
+				code=ErrorCode.VALIDATION_ERROR,
+				message="Unknown step",
+				details={"stage": str(target)},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	job = get_job_by_id(session, jobId)
+	if job is None:
+		return JSONResponse(
+			status_code=404,
+			content=build_error_envelope(
+				code=ErrorCode.JOB_NOT_FOUND,
+				message="Job does not exist",
+				details={"jobId": jobId},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	# Do not allow step rerun while the worker is actively processing.
+	if job.status in {"queued", "running"}:
+		return JSONResponse(
+			status_code=409,
+			content=build_error_envelope(
+				code=ErrorCode.JOB_NOT_RETRIABLE,
+				message="Job is currently queued/running; stop or wait before rerunning a step",
+				details={"jobId": jobId, "status": job.status},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	now_ms = _now_ms()
+	job.steps = _reset_steps_for_rerun(job, target)
+	job.status = "queued"
+	job.error = None
+	job.claimed_by = None
+	job.claim_token = None
+	job.lease_expires_at_ms = None
+	job.finished_at_ms = None
+	job.updated_at_ms = now_ms
+
+	# Invalidate downstream artifacts that will be regenerated by the rerun,
+	# while keeping upstream artifacts valid (dependency preservation).
+	if target in {PublicStage.INGEST, PublicStage.TRANSCRIBE}:
+		job.transcript = None
+		job.transcript_ref = None
+		job.transcript_meta = None
+		job.audio_ref = None
+		job.external_plan = None
+	elif target == PublicStage.ANALYZE:
+		job.external_plan = None
+
+	if target == PublicStage.INGEST:
+		project = session.get(Project, job.project_id)
+		if project is not None and (project.source_type or "").strip().lower() not in {"upload"}:
+			project.source_path = None
+			project.updated_at_ms = now_ms
+			session.add(project)
+
+	# Point stage at the target so the frontend immediately sees the rerun step;
+	# the worker recomputes progression from job.steps.
+	job.stage = target.value
+	session.add(job)
+	session.commit()
+
+	GLOBAL_JOB_EVENT_BUS.emit_state(
+		job_id=job.job_id,
+		project_id=job.project_id,
+		stage=job.stage,
+		message=f"status=queued step_rerun={target.value}",
+	)
+
+	return _job_to_dto(job)
+
+
+@router.post("/jobs/{jobId}/steps/{stage}/stop")
+def stop_job_step(jobId: str, stage: str, request: Request, session: Session = Depends(get_db_session)):
+	"""Request stopping a single running step (public stage).
+
+	Sets ``job.steps[stage]["stopRequested"] = true``. The worker observes the
+	flag at its next checkpoint (see worker_loop._step_check_stop), marks the
+	step failed with ``details.reason == "stopped_by_user"`` and fails the job
+	so the step card can show a red X and offer "Retry".
+
+	A step that is not currently running (pending / succeeded / failed) cannot
+	be stopped and returns JOB_STEP_NOT_STOPPABLE.
+	"""
+	try:
+		uuid.UUID(jobId)
+	except ValueError:
+		return JSONResponse(
+			status_code=400,
+			content=build_error_envelope(
+				code=ErrorCode.VALIDATION_ERROR,
+				message="Invalid jobId",
+				details={"jobId": jobId},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	try:
+		target = PublicStage(stage)
+	except ValueError:
+		return JSONResponse(
+			status_code=400,
+			content=build_error_envelope(
+				code=ErrorCode.VALIDATION_ERROR,
+				message="Unknown step",
+				details={"stage": stage},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	job = get_job_by_id(session, jobId)
+	if job is None:
+		return JSONResponse(
+			status_code=404,
+			content=build_error_envelope(
+				code=ErrorCode.JOB_NOT_FOUND,
+				message="Job does not exist",
+				details={"jobId": jobId},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	if job.status not in {"queued", "running"}:
+		return JSONResponse(
+			status_code=409,
+			content=build_error_envelope(
+				code=ErrorCode.JOB_STEP_NOT_STOPPABLE,
+				message="Step cannot be stopped: job is not currently processing",
+				details={"jobId": jobId, "status": job.status, "stage": target.value},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	steps = dict(job.steps) if isinstance(job.steps, dict) else {}
+	rec = steps.get(target.value)
+	step_status = str(rec.get("status") or "pending") if isinstance(rec, dict) else "missing"
+	if not isinstance(rec, dict) or step_status != "running":
+		return JSONResponse(
+			status_code=409,
+			content=build_error_envelope(
+				code=ErrorCode.JOB_STEP_NOT_STOPPABLE,
+				message="Step is not running and cannot be stopped",
+				details={
+					"jobId": jobId,
+					"stage": target.value,
+					"status": step_status,
+				},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+	# Flag the step so the worker aborts at its next checkpoint. Nested JSON
+	# mutation requires an explicit flag_modified so SQLAlchemy persists it.
+	rec["stopRequested"] = True
+	steps[target.value] = rec
+	job.steps = steps
+	flag_modified(job, "steps")
+	job.updated_at_ms = _now_ms()
+	session.add(job)
+	session.commit()
+
+	GLOBAL_JOB_EVENT_BUS.emit_state(
+		job_id=job.job_id,
+		project_id=job.project_id,
+		stage=job.stage,
+		message=f"step=stop_requested stage={target.value}",
+	)
+
+	return {"ok": True, "jobId": job.job_id, "stage": target.value, "status": "stop_requested"}
 
 
 @router.post("/projects/{projectId}/jobs/resume", response_model=JobDTO)
@@ -1728,23 +2020,9 @@ def resume_project_job(projectId: str, request: Request, payload: ResumeProjectJ
 			),
 		)
 
-	# Best-effort: if we have a persisted Result snapshot, recover plan into external_plan so resume can
-	# skip LLM plan generation (useful when failure happened in keyframes/assemble_result).
-	try:
-		if not isinstance(getattr(job, "external_plan", None), dict) and isinstance(getattr(project, "latest_result_id", None), str):
-			result = session.get(Result, project.latest_result_id)
-			if result is not None:
-				plan_candidate = {
-					"schemaVersion": getattr(result, "schema_version", None) or "2026-02-06",
-					"contentBlocks": getattr(result, "content_blocks", None) or [],
-					"mindmap": getattr(result, "mindmap", None) or {"nodes": [], "edges": []},
-				}
-				job.external_plan = validate_plan(plan_candidate)
-				job.llm_mode = "external"
-	except Exception:
-		# Ignore plan recovery failures; worker can regenerate if needed.
-		pass
-
+	# Full retry: clear stale pipeline artifacts so the worker regenerates the
+	# transcript and the plan (MD + mindmap) instead of reusing previous output.
+	# This mirrors retry_job for consistency.
 	now_ms = _now_ms()
 	job.status = "queued"
 	job.error = None
@@ -1754,12 +2032,26 @@ def resume_project_job(projectId: str, request: Request, payload: ResumeProjectJ
 	job.finished_at_ms = None
 	job.updated_at_ms = now_ms
 
-	# If this was a blocked external-plan job with no plan, allow backend to proceed.
+	job.transcript = None
+	job.transcript_ref = None
+	job.transcript_meta = None
+	job.audio_ref = None
+	job.external_plan = None
+	# Restart from the first stage; also signals the worker to skip artifact
+	# recovery (see worker_loop._recover_artifacts).
+	job.stage = "ingest"
+
+	# Clear project.source_path for URL projects so plan_media_source always
+	# re-downloads the correct media instead of reusing a stale file.
+	if (project.source_type or "").strip().lower() not in {"upload"}:
+		project.source_path = None
+		project.updated_at_ms = now_ms
+		session.add(project)
+
+	# After clearing stale external_plan, if the job was in external mode
+	# let it fall back to backend plan generation.
 	if (getattr(job, "llm_mode", None) or "backend").strip().lower() == "external" and not isinstance(getattr(job, "external_plan", None), dict):
 		job.llm_mode = "backend"
-		job.external_plan = None
-		job.stage = "plan"
-		job.progress = max(job.progress or 0.0, 0.6)
 
 	session.add(job)
 	session.commit()

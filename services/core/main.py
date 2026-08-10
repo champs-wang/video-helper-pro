@@ -41,6 +41,14 @@ if _is_frozen():
         sys.path.insert(0, _runtime_root)
     PROJECT_ROOT = _runtime_root
     SRC_DIR = _runtime_root
+    # Desktop install layout: load .env placed next to the executable
+    # (e.g. <install>/resources/backend/.env), then default DATA_DIR to a
+    # data directory next to the executable, creating it on demand.
+    _exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    _load_env_file(os.path.join(_exe_dir, ".env"))
+    if not os.environ.get("DATA_DIR"):
+        os.environ["DATA_DIR"] = os.path.join(_exe_dir, "data")
+    os.makedirs(os.environ["DATA_DIR"], exist_ok=True)
 else:
     PROJECT_ROOT = os.path.dirname(__file__)
     SRC_DIR = os.path.join(PROJECT_ROOT, "src")

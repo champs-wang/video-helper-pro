@@ -10,6 +10,49 @@ export async function fetchLatestResult(projectId: string): Promise<Result> {
     return apiFetch<Result>(url);
 }
 
+/* ── Transcription ── */
+
+export interface TranscriptionSegment {
+    segmentId: string;
+    blockIdx: number;
+    highlightIdx: number;
+    text: string;
+    startMs: number;
+    endMs: number;
+}
+
+export interface Transcription {
+    projectId: string;
+    segments: TranscriptionSegment[];
+}
+
+export async function fetchTranscription(projectId: string): Promise<Transcription> {
+    const url = `${config.apiBaseUrl}${endpoints.resultTranscription(projectId)}`;
+    return apiFetch<Transcription>(url);
+}
+
+/* ── Project video asset (works even when analysis failed after transcription) ── */
+
+export interface AssetDTO {
+    assetId: string;
+    projectId: string;
+    kind: string;
+    origin: string;
+    mimeType?: string | null;
+    sizeBytes?: number | null;
+    width?: number | null;
+    height?: number | null;
+    chapterId?: string | null;
+    timeMs?: number | null;
+    createdAtMs: number;
+    contentUrl: string;
+}
+
+export async function fetchProjectVideoAsset(projectId: string): Promise<AssetDTO> {
+    const url = `${config.apiBaseUrl}${endpoints.projectVideoAsset(projectId)}`;
+    return apiFetch<AssetDTO>(url);
+}
+
 /* ── Editing mutations (aligned with api.md Section 4) ── */
 
 /** Overwrite the entire mindmap graph. */

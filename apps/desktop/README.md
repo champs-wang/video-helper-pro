@@ -1,4 +1,4 @@
-# Video Helper Desktop
+# Video Helper Pro Desktop
 
 Electron 桌面客户端，将 Next.js 前端与 FastAPI 后端封装为原生桌面应用。
 

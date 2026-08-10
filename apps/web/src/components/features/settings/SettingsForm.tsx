@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { PlatformCookiesSection } from "./PlatformCookiesSection";
 import {
     useLlmCatalog,
     useActiveLlmSettings,
@@ -18,6 +19,7 @@ import {
     useRemoteLlmModels,
 } from "@/lib/api/llmSettingsQueries";
 import type { ActiveSettingsResponse, Model, Provider, RemoteModelsResponse } from "@/lib/contracts/llmSettingsTypes";
+import { useAppSettings, useUpdateAppSettings } from "@/lib/api/settingsQueries";
 
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
@@ -846,6 +848,113 @@ function ProviderLlmCard({
     );
 }
 
+// ─── Step Timeout Section ────────────────────────────────────────────────────
+
+const STEP_TIMEOUT_STAGES: { stage: string; labelKey: string; defaultS: number }[] = [
+    { stage: "ingest", labelKey: "ingest", defaultS: 120 },
+    { stage: "transcribe", labelKey: "transcribe", defaultS: 600 },
+    { stage: "analyze", labelKey: "analyze", defaultS: 600 },
+    { stage: "extract_keyframes", labelKey: "extractKeyframes", defaultS: 300 },
+    { stage: "assemble_result", labelKey: "assembleResult", defaultS: 300 },
+];
+
+function StepTimeoutSection() {
+    const t = useTranslations("Settings");
+    const tResults = useTranslations("Results.progress.stages");
+    const { data: appSettings } = useAppSettings();
+    const updateApp = useUpdateAppSettings();
+
+    const currentTimeouts = appSettings?.stepTimeouts ?? {};
+
+    const [values, setValues] = useState<Record<string, string>>({});
+    const [hasChanges, setHasChanges] = useState(false);
+    const [saved, setSaved] = useState(false);
+
+    useEffect(() => {
+        if (!appSettings) return;
+        const init: Record<string, string> = {};
+        for (const st of STEP_TIMEOUT_STAGES) {
+            init[st.stage] = String(currentTimeouts[st.stage] ?? st.defaultS);
+        }
+        setValues(init);
+        setHasChanges(false);
+        setSaved(false);
+    }, [appSettings]);
+
+    const handleChange = (stage: string, raw: string) => {
+        setValues((prev) => ({ ...prev, [stage]: raw }));
+        setHasChanges(true);
+        setSaved(false);
+    };
+
+    const handleSave = async () => {
+        const payload: Record<string, number> = {};
+        for (const st of STEP_TIMEOUT_STAGES) {
+            const v = parseInt(values[st.stage], 10);
+            if (!isNaN(v) && v > 0) {
+                payload[st.stage] = v;
+            }
+        }
+        try {
+            await updateApp.mutateAsync({ stepTimeouts: payload });
+            setHasChanges(false);
+            setSaved(true);
+            setTimeout(() => setSaved(false), 3000);
+        } catch {
+            // error shown by mutation state
+        }
+    };
+
+    return (
+        <div className="bg-white rounded-2xl border border-stone-200 shadow-sm overflow-hidden">
+            <div className="p-6 xl:p-8">
+                <h3 className="text-sm xl:text-lg font-semibold text-stone-500 uppercase tracking-wider mb-5 xl:mb-6">
+                    {t("stepTimeoutsTitle")}
+                </h3>
+                <p className="text-xs xl:text-sm text-stone-500 mb-5">{t("stepTimeoutsHint")}</p>
+                <div className="space-y-3">
+                    {STEP_TIMEOUT_STAGES.map((st) => (
+                        <div key={st.stage} className="flex items-center gap-4">
+                            <label className="w-32 xl:w-40 text-sm xl:text-base font-medium text-stone-700 shrink-0 whitespace-nowrap leading-none">
+                                {tResults(st.labelKey)}
+                            </label>
+                            <input
+                                type="number"
+                                min={10}
+                                max={7200}
+                                value={values[st.stage] ?? ""}
+                                onChange={(e) => handleChange(st.stage, e.target.value)}
+                                className="w-24 xl:w-28 shrink-0 px-3 py-2 text-sm border border-stone-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400 focus:border-transparent"
+                            />
+                            <span className="text-xs xl:text-sm text-stone-400 shrink-0 whitespace-nowrap leading-none">{t("seconds")}</span>
+                        </div>
+                    ))}
+                </div>
+
+                <div className="mt-5 flex items-center gap-3">
+                    <button
+                        type="button"
+                        onClick={handleSave}
+                        disabled={!hasChanges || updateApp.isPending}
+                        className="px-5 py-2.5 bg-blue-600 text-white text-sm font-medium rounded-xl hover:bg-blue-700 disabled:bg-stone-300 disabled:cursor-not-allowed transition-colors shadow-sm"
+                    >
+                        {updateApp.isPending ? t("saving") : t("save")}
+                    </button>
+                    {saved ? (
+                        <span className="text-sm text-emerald-600 font-medium">{t("saved")}</span>
+                    ) : null}
+                    {updateApp.isError ? (
+                        <span className="text-sm text-red-600">
+                            {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
+                            {t("saveFailed", { error: (updateApp.error as any)?.message || "" })}
+                        </span>
+                    ) : null}
+                </div>
+            </div>
+        </div>
+    );
+}
+
 // ─── Main SettingsForm ────────────────────────────────────────────────────────
 
 export function SettingsForm() {
@@ -1091,6 +1200,14 @@ export function SettingsForm() {
 
             <div>
                 <h3 className="text-sm xl:text-lg font-semibold text-stone-500 uppercase tracking-wider mb-4 xl:mb-5">{t("availableProviders")}</h3>
+                <div className="mb-4 xl:mb-5 p-4 bg-stone-100 border border-stone-200 rounded-2xl flex gap-3">
+                    <svg className="w-4 h-4 mt-0.5 shrink-0 text-stone-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                    </svg>
+                    <p className="text-sm text-stone-600 leading-relaxed">
+                        {t.rich("infoNote", { strong: (chunks) => <strong className="text-stone-800">{chunks}</strong> })}
+                    </p>
+                </div>
                 <div className="space-y-2 xl:space-y-2.5">
                     {catalog?.providers.map((provider) => (
                         <ProviderLlmCard
@@ -1142,14 +1259,9 @@ export function SettingsForm() {
                 </div>
             </div>
 
-            <div className="p-4 bg-stone-100 border border-stone-200 rounded-2xl flex gap-3">
-                <svg className="w-4 h-4 mt-0.5 shrink-0 text-stone-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                </svg>
-                <p className="text-sm text-stone-600 leading-relaxed">
-                    {t.rich("infoNote", { strong: (chunks) => <strong className="text-stone-800">{chunks}</strong> })}
-                </p>
-            </div>
+            <PlatformCookiesSection />
+
+            <StepTimeoutSection />
         </div>
     );
 }

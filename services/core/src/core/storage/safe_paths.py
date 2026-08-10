@@ -37,6 +37,22 @@ def resolve_under_data_dir(relative_path: str | Path) -> Path:
 	return abs_path
 
 
+def resolve_under_base(base: str | Path, name: str) -> Path:
+	"""Resolve a single directory name under an arbitrary configured base path.
+
+	The base itself is trusted (e.g. obsidian vault path from app settings);
+	only `name` must be a single non-traversing directory name. Raises
+	PathTraversalBlockedError on any escape attempt.
+	"""
+
+	base_path = Path(base).resolve()
+	validate_single_dir_name(name)
+	target = (base_path / name).resolve()
+	if not _is_relative_to(target, base_path):
+		raise PathTraversalBlockedError("path escapes base directory")
+	return target
+
+
 def safe_stat_under_data_dir(relative_path: str | Path) -> os.stat_result:
 	"""Stat a relative path under DATA_DIR.
 
@@ -65,5 +81,3 @@ def validate_single_dir_name(value: str) -> None:
 	# Disallow any path separators or traversal patterns.
 	if any(sep in value for sep in ("/", "\\")):
 		raise PathTraversalBlockedError("path separators not allowed")
-	if ".." in value:
-		raise PathTraversalBlockedError("traversal not allowed")

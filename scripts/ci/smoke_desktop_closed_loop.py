@@ -113,7 +113,7 @@ def _load_product_name(repo_root: Path) -> str:
 			return product.strip()
 	except Exception:
 		pass
-	return "Video Helper"
+	return "Video Helper Pro"
 
 
 def _is_windows() -> bool:

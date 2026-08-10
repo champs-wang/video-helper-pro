@@ -5,7 +5,7 @@ export type AnalysisViewMode = "running" | "blocked" | "failed" | "succeeded" | 
 export function getAnalysisViewMode(job: Job | undefined): AnalysisViewMode {
     if (!job) return "loading";
     if (job.status === "succeeded") return "succeeded";
-    if (job.status === "failed" && job.error) return "failed";
+    if (job.status === "failed") return "failed";
 
     const details = job.error?.details;
     const detailsObj = details && typeof details === "object" ? (details as Record<string, unknown>) : null;

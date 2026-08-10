@@ -46,9 +46,16 @@ _COOKIES_FILE_NAME = "ytdlp_cookies.txt"
 
 
 def _auto_load_cookies() -> None:
-    """If a cookies file was previously uploaded, restore YTDLP_COOKIES_FILE
-    in this process at startup so yt-dlp picks it up without a manual .env edit."""
-    # Only override if not already set via .env / system environment.
+    """Set default cookie strategy at startup.
+
+    1. Default YTDLP_COOKIES_FROM_BROWSER to ``chrome`` so yt-dlp can
+       attempt to read the browser's live session cookies.
+    2. If a previously uploaded cookies.txt exists, restore YTDLP_COOKIES_FILE.
+    """
+    # Set default browser cookie source unless already configured.
+    # Disabled to prevent browser interaction: os.environ.setdefault("YTDLP_COOKIES_FROM_BROWSER", "chrome")
+
+    # Only override YTDLP_COOKIES_FILE if not already set via .env / system env.
     if os.environ.get("YTDLP_COOKIES_FILE"):
         return
     cookies_path = Path(get_data_dir()) / "cookies" / _COOKIES_FILE_NAME

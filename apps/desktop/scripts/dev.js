@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Development startup helper for Video Helper Desktop
+ * Development startup helper for Video Helper Pro Desktop
  *
  * Usage: node apps/desktop/scripts/dev.js
  *
@@ -113,7 +113,7 @@ function cleanup() {
 }
 
 async function main() {
-    console.log('🚀 Starting Video Helper Desktop (dev mode)...\n');
+    console.log('🚀 Starting Video Helper Pro Desktop (dev mode)...\n');
 
     // First compile TypeScript main process
     console.log('🔨 Compiling Electron main process...');

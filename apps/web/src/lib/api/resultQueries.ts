@@ -2,6 +2,8 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { queryKeys } from "./queryKeys";
 import {
     fetchLatestResult,
+    fetchTranscription,
+    fetchProjectVideoAsset,
     saveMindmap,
     saveContentBlocks,
     editBlock,
@@ -17,6 +19,30 @@ export function useLatestResult(projectId: string, options?: { enabled?: boolean
         queryKey: queryKeys.result(projectId),
         queryFn: () => fetchLatestResult(projectId),
         retry: false,
+        enabled: options?.enabled ?? true,
+    });
+}
+
+/* ── Transcription query ── */
+
+export function useTranscription(projectId: string, options?: { enabled?: boolean }) {
+    return useQuery({
+        queryKey: queryKeys.transcription(projectId),
+        queryFn: () => fetchTranscription(projectId),
+        retry: false,
+        staleTime: 5 * 60 * 1000,
+        enabled: options?.enabled ?? true,
+    });
+}
+
+/* ── Project video asset query (usable when analysis failed) ── */
+
+export function useProjectVideoAsset(projectId: string, options?: { enabled?: boolean }) {
+    return useQuery({
+        queryKey: queryKeys.projectVideoAsset(projectId),
+        queryFn: () => fetchProjectVideoAsset(projectId),
+        retry: false,
+        staleTime: 5 * 60 * 1000,
         enabled: options?.enabled ?? true,
     });
 }

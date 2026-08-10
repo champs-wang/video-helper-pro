@@ -9,6 +9,7 @@ import { getAnalysisViewMode, isDuplicateAnalyzedBlocked } from "@/lib/utils/ana
 import { pickUserFacingLog } from "@/lib/utils/jobLogDisplay";
 import { AnalysisStepper } from "./AnalysisStepper";
 import { AnalysisProgressBar } from "./AnalysisProgressBar";
+import { AnalysisStepCards } from "./AnalysisStepCards";
 
 export type AnalysisProgressPanelProps = {
     job: Job | undefined;
@@ -26,6 +27,10 @@ export type AnalysisProgressPanelProps = {
     /** When true, show brief success state before parent navigates away */
     showSuccessTransition?: boolean;
     logsAnchorId?: string;
+    /** Consecutive poll failures exceeded the threshold: backend looks unreachable */
+    backendUnreachable?: boolean;
+    /** Download sub-phase state (active / percent 0-100 / long-no-progress) */
+    download?: { active: boolean; percent: number; stalled: boolean };
 };
 
 export function AnalysisProgressPanel({
@@ -43,6 +48,8 @@ export function AnalysisProgressPanel({
     actionError = null,
     showSuccessTransition = false,
     logsAnchorId,
+    backendUnreachable = false,
+    download,
 }: AnalysisProgressPanelProps) {
     const t = useTranslations("Results.progress");
     const router = useRouter();
@@ -52,9 +59,15 @@ export function AnalysisProgressPanel({
     const userLog = pickUserFacingLog(logs?.items);
     const asrFallbackLog = logs?.items?.find((item) => item.message.includes("asr_fallback"));
 
-    const stageLabel = !job?.stage
-        ? t("preparing")
-        : t("processing", { stage: getPublicStageDisplay(job.stage) });
+    const isDownloadActive = !!download?.active;
+    // While downloading, show the real download percentage (derived from the
+    // job.progress sub-range [0.10, 0.20)); otherwise show overall progress.
+    const displayPercent = isDownloadActive ? download!.percent : progressPercent;
+    const stageLabel = isDownloadActive
+        ? t("downloadingVideo")
+        : !job?.stage
+          ? t("preparing")
+          : t("processing", { stage: getPublicStageDisplay(job.stage) });
 
     const canCancel = job?.status === "running" || job?.status === "queued" || (job?.status === "blocked" && !isDuplicateBlocked);
     const canResume =
@@ -122,7 +135,18 @@ export function AnalysisProgressPanel({
             {viewMode === "running" && (
                 <>
                     <AnalysisStepper currentStage={job.stage} size={isLarge ? "lg" : "md"} />
-                    <AnalysisProgressBar percent={progressPercent} stageLabel={stageLabel} animated size={isLarge ? "lg" : "md"} />
+                    <AnalysisStepCards job={job} jobRunning canRerun={false} />
+                    <AnalysisProgressBar percent={displayPercent} stageLabel={stageLabel} animated size={isLarge ? "lg" : "md"} />
+                    {backendUnreachable ? (
+                        <p className={`w-full text-amber-800 bg-amber-50 rounded-xl border border-amber-200 ${isLarge ? "text-sm px-5 py-3" : "text-xs px-4 py-2"}`}>
+                            {t("backendUnreachable")}
+                        </p>
+                    ) : null}
+                    {isDownloadActive && download!.stalled ? (
+                        <p className={`w-full text-amber-800 bg-amber-50 rounded-xl border border-amber-200 ${isLarge ? "text-sm px-5 py-3" : "text-xs px-4 py-2"}`}>
+                            {t("downloadStalled")}
+                        </p>
+                    ) : null}
                     {userLog ? (
                         <p className={`w-full text-stone-600 bg-stone-50 rounded-xl border border-stone-200 ${isLarge ? "text-base px-5 py-3" : "text-sm px-4 py-2"}`}>
                             {userLog}
@@ -175,7 +199,9 @@ export function AnalysisProgressPanel({
             )}
 
             {viewMode === "failed" && (
-                <FailedAnalysisCard
+                <>
+                    <AnalysisStepCards job={job} jobRunning={false} canRerun />
+                    <FailedAnalysisCard
                     job={job}
                     canResume={canResume}
                     resumeLabel={resumeLabel}
@@ -185,6 +211,7 @@ export function AnalysisProgressPanel({
                     actionError={actionError}
                     logsAnchorId={logsAnchorId}
                 />
+                </>
             )}
 
             {viewMode === "running" && actionError ? (

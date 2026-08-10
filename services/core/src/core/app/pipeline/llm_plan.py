@@ -1051,6 +1051,7 @@ def _generate_json_with_repair(
 	log_scope: str,
 	on_request_ready: Callable[[dict], None] | None = None,
 	max_tokens: int | None = None,
+	should_cancel: Callable[[], bool] | None = None,
 ) -> dict:
 	t_start = time.perf_counter()
 	messages = request.get("messages") if isinstance(request.get("messages"), list) else []
@@ -1068,7 +1069,7 @@ def _generate_json_with_repair(
 				)
 			except Exception:
 				pass
-		res = provider.generate_json(task_name, {"messages": messages}, max_tokens=max_tokens)
+		res = provider.generate_json(task_name, {"messages": messages}, max_tokens=max_tokens, should_cancel=should_cancel)
 	except AnalyzeError as exc:
 		details = dict(exc.details or {})
 		if details.get("reason") == "invalid_llm_output":
@@ -1087,6 +1088,7 @@ def _generate_json_with_repair(
 				output_language=output_language,
 				log_scope=log_scope,
 				on_request_ready=on_request_ready,
+				should_cancel=should_cancel,
 			)
 			repaired = True
 			total_elapsed = time.perf_counter() - t_start
@@ -1113,6 +1115,7 @@ def _generate_json_with_repair(
 			output_language=output_language,
 			log_scope=log_scope,
 			on_request_ready=on_request_ready,
+			should_cancel=should_cancel,
 		)
 		repaired = True
 		total_elapsed = time.perf_counter() - t_start
@@ -1139,6 +1142,7 @@ def _generate_json_with_repair(
 			output_language=output_language,
 			log_scope=log_scope,
 			on_request_ready=on_request_ready,
+			should_cancel=should_cancel,
 		)
 		repaired = True
 		total_elapsed = time.perf_counter() - t_start
@@ -1159,6 +1163,7 @@ def _generate_json_with_repair(
 			output_language=output_language,
 			log_scope=log_scope,
 			on_request_ready=on_request_ready,
+			should_cancel=should_cancel,
 		)
 		repaired = True
 		total_elapsed = time.perf_counter() - t_start
@@ -1243,6 +1248,7 @@ def generate_plan(
 	on_content_blocks_ready: Callable[[dict], None] | None = None,
 	on_mindmap_ready: Callable[[dict], None] | None = None,
 	on_request_ready: Callable[[dict], None] | None = None,
+	checkpoint: Callable[[], None] | None = None,
 ) -> dict:
 	"""Generate a unified analysis plan via LLM.
 
@@ -1302,6 +1308,19 @@ def generate_plan(
 				details={"reason": "plan_request_invalid", "task": "plan_content_blocks"},
 			)
 
+		if callable(checkpoint):
+			checkpoint()
+
+		_plan_cancel = lambda: False
+		if callable(checkpoint):
+			def _should_cancel():
+				try:
+					checkpoint()
+					return False
+				except Exception:
+					return True
+			_plan_cancel = _should_cancel
+
 		blocks_out = _generate_json_with_repair(
 			provider=provider,
 			task_name="plan_content_blocks",
@@ -1313,6 +1332,7 @@ def generate_plan(
 			log_scope="plan",
 			on_request_ready=on_request_ready,
 			max_tokens=16384,
+			should_cancel=_plan_cancel,
 		)
 
 	content_blocks = blocks_out.get("contentBlocks") if isinstance(blocks_out.get("contentBlocks"), list) else []
@@ -1346,11 +1366,47 @@ def generate_plan(
 			details={"reason": "plan_request_invalid", "task": "plan_mindmap"},
 		)
 
+	# Build a contextual schema summary that includes the actual valid block/highlight IDs
+	# so that both the primary LLM and the repair LLM know which IDs are valid.
+	valid_block_ids = sorted(
+		[b.get("blockId") for b in content_blocks if isinstance(b, dict) and isinstance(b.get("blockId"), str)]
+	)
+	valid_highlight_ids: list[str] = []
+	for b in content_blocks:
+		if not isinstance(b, dict):
+			continue
+		hls = b.get("highlights")
+		if isinstance(hls, list):
+			for h in hls:
+				if isinstance(h, dict) and isinstance(h.get("highlightId"), str):
+					valid_highlight_ids.append(h["highlightId"])
+	mindmap_schema_summary = _PLAN_MINDMAP_SCHEMA_SUMMARY
+	if valid_block_ids:
+		mindmap_schema_summary = (
+			_PLAN_MINDMAP_SCHEMA_SUMMARY
+			+ f" Valid contentBlocks[].blockId values: [{', '.join(valid_block_ids)}]."
+		)
+		if valid_highlight_ids:
+			mindmap_schema_summary += f" Valid highlightId values: [{', '.join(valid_highlight_ids)}]."
+
+	if callable(checkpoint):
+		checkpoint()
+
+	_mindmap_cancel = lambda: False
+	if callable(checkpoint):
+		def _mm_should_cancel():
+			try:
+				checkpoint()
+				return False
+			except Exception:
+				return True
+		_mindmap_cancel = _mm_should_cancel
+
 	mindmap_out = _generate_json_with_repair(
 		provider=provider,
 		task_name="plan_mindmap",
 		repair_task_name="plan_mindmap_repair",
-		schema_summary=_PLAN_MINDMAP_SCHEMA_SUMMARY,
+		schema_summary=mindmap_schema_summary,
 		request=req_mindmap,
 		validate_and_normalize=lambda payload: validate_plan_mindmap(
 			payload=payload,
@@ -1360,6 +1416,7 @@ def generate_plan(
 		output_language=output_language,
 		log_scope="plan",
 		on_request_ready=on_request_ready,
+		should_cancel=_mindmap_cancel,
 		max_tokens=8192,
 	)
 	mindmap_dur = time.perf_counter() - t_mindmap_start
@@ -1530,7 +1587,24 @@ def build_plan_mindmap_request(
         "topic(type=\"topic\",level=1,data.targetBlockId REQUIRED referencing contentBlocks[].blockId); "
         "detail(type=\"detail\",level=2,data.targetBlockId REQUIRED, data.targetHighlightId OPTIONAL). "
         "edge fields: {id:str, source:str, target:str, label?:str}. source/target MUST reference node ids. label is OPTIONAL. "
-        "Topology: root->topics->details (DAG). root has no incoming edges."
+        "Topology: root->topics->details (DAG). root has no incoming edges. "
+        + (
+            "IMPORTANT: valid contentBlocks[].blockId values are: ["
+            + ", ".join(sorted(set(b.get("blockId") for b in content_blocks if isinstance(b, dict) and isinstance(b.get("blockId"), str))))
+            + "]. "
+            "Use these EXACT strings for data.targetBlockId, NEVER use mindmap node ids. "
+        )
+        + (
+            "Valid highlightId values: ["
+            + ", ".join(
+                sorted(
+                    h.get("highlightId")
+                    for b in content_blocks if isinstance(b, dict) and isinstance(b.get("highlights"), list)
+                    for h in b["highlights"] if isinstance(h, dict) and isinstance(h.get("highlightId"), str)
+                )
+            )
+            + "]. "
+        )
         + lang_hint
     )
 

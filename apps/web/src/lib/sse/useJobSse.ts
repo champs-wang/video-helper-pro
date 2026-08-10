@@ -87,6 +87,7 @@ export function useJobSse(options: UseJobSseOptions): UseJobSseReturn {
         // Update React Query cache based on event type
         if (event.type === "progress" || event.type === "state") {
           let shouldRefetchJob = false;
+          let stageChanged = false;
           queryClient.setQueryData<Job>(queryKeys.job(jobId), (old) => {
             if (!old) return old;
 
@@ -95,10 +96,15 @@ export function useJobSse(options: UseJobSseOptions): UseJobSseReturn {
               shouldRefetchJob = true;
             }
 
+            const nextStage = isJobStage(event.stage) ? event.stage : old.stage;
+            if (nextStage !== old.stage) {
+              stageChanged = true;
+            }
+
             return {
               ...old,
               status: nextStatus,
-              stage: isJobStage(event.stage) ? event.stage : old.stage,
+              stage: nextStage,
               progress: typeof event.progress === "number" ? event.progress : old.progress,
               updatedAtMs: event.tsMs,
             };
@@ -107,6 +113,12 @@ export function useJobSse(options: UseJobSseOptions): UseJobSseReturn {
           // When we get a terminal state via SSE, force a refetch once to pull
           // the full job payload (especially job.error) even if polling is disabled.
           if (shouldRefetchJob && isTerminalFromState) {
+            queryClient.invalidateQueries({ queryKey: queryKeys.job(jobId) });
+          }
+
+          // When stage changes (e.g. transcribe→analyze), refetch to get updated
+          // steps array. SSE only carries status/stage/progress, not steps.
+          if (stageChanged) {
             queryClient.invalidateQueries({ queryKey: queryKeys.job(jobId) });
           }
         }

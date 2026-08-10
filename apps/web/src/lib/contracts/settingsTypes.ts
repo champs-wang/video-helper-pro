@@ -25,3 +25,14 @@ export type UpdateSettingsRequest = {
     allowRulesFallback?: boolean;
     debug?: boolean;
 };
+
+// App-level settings (Obsidian, step timeouts)
+export type AppSettings = {
+    obsidianVaultPath: string;
+    stepTimeouts?: Record<string, number>;
+};
+
+export type UpdateAppSettingsRequest = {
+    obsidianVaultPath?: string | null;
+    stepTimeouts?: Record<string, number> | null;
+};

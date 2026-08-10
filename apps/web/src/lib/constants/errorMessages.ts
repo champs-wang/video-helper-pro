@@ -64,6 +64,9 @@ export function resolveErrorPresentation(error: JobErrorPayload, t: TranslateFn)
         } else if (reason === "timeout") {
             summary = t("error.timeout.summary");
             suggestion = t("error.timeout.suggestion");
+        } else if (reason === "cookies_needed") {
+            summary = t("error.cookiesNeeded.summary");
+            suggestion = t("error.cookiesNeeded.suggestion");
         } else if (reason === "content_blocked") {
             summary = t("error.contentBlocked.summary");
             suggestion = t("error.contentBlocked.suggestion");

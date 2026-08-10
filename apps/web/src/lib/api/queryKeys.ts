@@ -9,7 +9,9 @@ export const queryKeys = {
   logs: (jobId: string) => ["jobs", jobId, "logs"] as const,
   // Results & Assets query keys
   result: (projectId: string) => ["results", projectId] as const,
+  transcription: (projectId: string) => ["results", projectId, "transcription"] as const,
   asset: (assetId: string) => ["assets", assetId] as const,
+  projectVideoAsset: (projectId: string) => ["projects", projectId, "video-asset"] as const,
   // Search query keys
   search: (query: string) => ["search", query] as const,
   // LLM Settings query keys
@@ -28,4 +30,5 @@ export const queryKeys = {
   quizDetail: (sessionId: string) => ["quiz", "detail", sessionId] as const,
   // Settings
   settings: ["settings"] as const,
+  appSettings: ["app-settings"] as const,
 };

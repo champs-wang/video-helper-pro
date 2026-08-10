@@ -49,7 +49,14 @@ def map_keyframes_error(exc: Exception) -> dict:
 					details[k] = exc.details.get(k)
 		return {"code": ErrorCode.JOB_STAGE_FAILED, "message": "Invalid media content", "details": details}
 
-	return {"code": ErrorCode.JOB_STAGE_FAILED, "message": "Unexpected error", "details": {"reason": "unexpected"}}
+	# Fallback: surface the real exception so unknown failures are debuggable
+	# end-to-end instead of being swallowed into reason=unexpected. Business
+	# ValueError messages are curated and safe to expose.
+	msg = str(exc) or exc.__class__.__name__
+	if len(msg) > 300:
+		msg = msg[:297] + "..."
+	reason = "invalid_input" if isinstance(exc, ValueError) else exc.__class__.__name__
+	return {"code": ErrorCode.JOB_STAGE_FAILED, "message": msg, "details": {"reason": reason}}
 
 
 def extract_keyframes_at_times(
@@ -120,7 +127,26 @@ def extract_keyframes_at_times(
 	if not isinstance(source_rel, str) or not source_rel:
 		raise ValueError("project.source_path missing for keyframes")
 
+	# Try DATA_DIR first, then fallback to Obsidian vault (video may have been
+	# downloaded into the vault when Obsidian export is enabled). Downloads now
+	# land directly in vault/<safe>/videos/ (no job_id subdirectory since the
+	# UUID-dir removal); historical jobs may still have videos/<job_id>/.
 	source_abs = resolve_under_data_dir(source_rel)
+	if not source_abs.exists() or not source_abs.is_file():
+		from core.app.pipeline.transcribe_real import _safe_dir_name
+		from core.db.models.app_settings import AppSetting
+		vault_row = session.query(AppSetting).filter(AppSetting.key == "obsidian_vault_path").first()
+		if vault_row and isinstance(getattr(vault_row, "value", None), str) and vault_row.value:
+			safe_name = _safe_dir_name(project.title) if project.title else project.project_id
+			videos_dir = Path(vault_row.value) / safe_name / "videos"
+			cand_bases = [videos_dir]
+			if job_id:
+				cand_bases.append(videos_dir / job_id)
+			for cand_base in cand_bases:
+				cand = cand_base / Path(source_rel).name
+				if cand.exists() and cand.is_file():
+					source_abs = cand
+					break
 	if not source_abs.exists() or not source_abs.is_file():
 		raise ValueError("project source media not readable")
 

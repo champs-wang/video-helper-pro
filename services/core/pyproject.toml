@@ -11,4 +11,8 @@ dependencies = [
     "fastapi[standard]>=0.128.0",
     "pytest>=9.0.2",
     "sqlalchemy>=2.0.46",
+    "yt-dlp>=2026.7.4",
+    "browser-cookie3>=0.20.1",
+    "pycryptodomex>=3.23.0",
+    "websocket-client>=1.9.0",
 ]

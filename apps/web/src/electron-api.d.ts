@@ -29,6 +29,10 @@ declare global {
       onUpdateDownloaded: (cb: (version: string) => void) => (() => void) | void;
       onUpdateError: (cb: (message: string) => void) => (() => void) | void;
       installUpdate: () => Promise<void>;
+
+      getAutoLaunch: () => Promise<boolean>;
+      setAutoLaunch: (enabled: boolean) => Promise<boolean>;
+      selectFolder: () => Promise<string | null>;
     };
   }
 }

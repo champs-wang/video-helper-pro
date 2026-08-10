@@ -1,4 +1,4 @@
-<h1 align="center">Video Helper</h1>
+<h1 align="center">Video Helper Pro</h1>
 
 <p align="center">
   <strong>基于 AI 的智能视频分析助手，让视频学习更高效</strong>
@@ -23,7 +23,7 @@
 
 ## 📖 项目简介
 
-**Video Helper** 是一款基于 AI 的**智能视频学习助手**，旨在显著提升**视频分析**、**知识复习**与**内容总结**的效率。它是您不可或缺的 **AI 学习助手**。
+**Video Helper Pro** 是一款基于 AI 的**智能视频学习助手**，旨在显著提升**视频分析**、**知识复习**与**内容总结**的效率。它是您不可或缺的 **AI 学习助手**。
 
 本项目采用全栈 Monorepo 架构，集成了先进的 **LLM 分析流水线**。用户只需提供视频链接（如 Bilibili, YouTube, TikTok）或上传本地视频，系统即可自动提取核心内容，生成结构化的**思维导图**和**重点摘要**。
 
@@ -43,9 +43,9 @@ https://github.com/user-attachments/assets/708b6ee1-0e4f-4cf7-b153-b0c713d6331f
 - **练习画布 (Quiz Canvas)**: AI 根据视频知识点自动出题，提供针对性练习与反馈。
 - **灵活编辑**: 支持用户手动调整思维导图结构与摘要内容，定制个性化学习笔记。
 
-### 🚀 为什么选择 Video Helper？
+### 🚀 为什么选择 Video Helper Pro？
 
-| 功能特性 | 传统视频学习 | Video Helper |
+| 功能特性 | 传统视频学习 | Video Helper Pro |
 | :--- | :--- | :--- |
 | **内容结构化** | 手写笔记，耗时费力 | **自动生成思维导图和重点笔记** |
 | **查找知识点** | 反复拖动进度条 | **点击节点精准跳转** |
@@ -253,7 +253,7 @@ video-helper/
 
 ## ❓ 常见问题 (FAQ)
 
-**Q: Video Helper 支持哪些视频平台？**
+**Q: Video Helper Pro 支持哪些视频平台？**
 A: 我们通过 `yt-dlp` 实现视频下载，支持 Bilibili, YouTube 等多个主流视频平台；同时也支持上传本地 MP4/MKV 格式视频进行分析。
 
 **Q: 我需要付费使用大模型吗？**

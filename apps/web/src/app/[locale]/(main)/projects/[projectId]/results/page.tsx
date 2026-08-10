@@ -2,7 +2,7 @@
 
 import { useRef, useState, useEffect, useCallback } from "react";
 import { useParams, useSearchParams, useRouter } from "next/navigation";
-import { useLatestResult } from "@/lib/api/resultQueries";
+import { useLatestResult, useTranscription, useProjectVideoAsset } from "@/lib/api/resultQueries";
 import { useProjectDetail } from "@/lib/api/projectQueries";
 import { useJobQueryWithOptions, useJobLogsQueryWithOptions } from "@/lib/api/jobQueries";
 import { useJobSse } from "@/lib/sse/useJobSse";
@@ -11,24 +11,31 @@ import { VideoPlayer, type VideoPlayerRef } from "@/components/features/player/V
 import { MindmapEditor } from "@/components/features/editor/MindmapEditor";
 import { FloatingPlayer } from "@/components/features/player/FloatingPlayer";
 import { NoteEditor, NoteEditorRef } from "@/components/features/editor/NoteEditor";
+import { TranscriptionPanel } from "@/components/features/editor/TranscriptionPanel";
 import { endpoints } from "@/lib/api/endpoints";
 import { useQueryClient } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/api/queryKeys";
 import { AIChat } from "@/components/features/editor/AIChat";
 import { ExercisesCanvas } from "@/components/features/editor/ExercisesCanvas";
 import { fetchQuizSessions } from "@/lib/api/ai";
-import { MessageSquare, Layout, BrainCircuit } from "lucide-react";
+import { MessageSquare, Layout, BrainCircuit, ChevronDown, ChevronRight, Captions } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { cancelJob, resumeProjectJob } from "@/lib/api/jobApi";
 import { AnalysisProgressPanel } from "@/components/features/analysis/AnalysisProgressPanel";
+import { AnalysisStepCards } from "@/components/features/analysis/AnalysisStepCards";
+import { useDownloadPhase } from "@/components/features/analysis/useDownloadPhase";
 import { isDuplicateAnalyzedBlocked } from "@/lib/utils/analysisViewMode";
 
 const SUCCESS_NAV_DELAY_MS = 450;
+
+/** Consecutive poll failures (polling mode) before showing "backend unreachable". */
+const BACKEND_UNREACHABLE_FAILURE_THRESHOLD = 3;
 
 function JobProgress({ jobId, projectId }: { jobId: string; projectId: string }) {
     const searchParams = useSearchParams();
     const queryClient = useQueryClient();
     const router = useRouter();
+    const t = useTranslations("Results");
 
     const didNavigateRef = useRef(false);
     const successScheduledRef = useRef(false);
@@ -64,9 +71,22 @@ function JobProgress({ jobId, projectId }: { jobId: string; projectId: string })
         },
     });
 
-    const pollingEnabled = connectionMode !== "sse";
-    const { data: job } = useJobQueryWithOptions(jobId, { pollingEnabled });
+    // Always poll regardless of SSE state, so the page self-heals even if
+    // SSE events are lost (backend restart, network blip). Polling only runs
+    // while the job is running/queued and stops automatically at terminal state.
+    const pollingEnabled = true;
+    const { data: job, failureCount, isError } = useJobQueryWithOptions(jobId, { pollingEnabled });
     const { data: logs } = useJobLogsQueryWithOptions(jobId, undefined, { pollingEnabled });
+
+    // Requirement 1: stop silent infinite spinner. After N consecutive poll
+    // failures (polling mode only; SSE mode does not poll), surface a clear
+    // "backend unreachable" notice. Polling keeps running and the notice
+    // disappears automatically once a poll succeeds.
+    const backendUnreachable =
+        pollingEnabled && failureCount >= BACKEND_UNREACHABLE_FAILURE_THRESHOLD;
+
+    // Requirements 2+3: download sub-phase progress + long-no-progress warning.
+    const download = useDownloadPhase(job);
 
     const [actionError, setActionError] = useState<string | null>(null);
     const [isResuming, setIsResuming] = useState(false);
@@ -112,6 +132,44 @@ function JobProgress({ jobId, projectId }: { jobId: string; projectId: string })
 
     const duplicateBlocked = isDuplicateAnalyzedBlocked(job);
 
+    // Show transcript + video as soon as transcription succeeds, so the user
+    // can watch while analysis is still running (or after it fails).
+    const transcribeSucceeded = !!job?.steps?.some(
+        (s) => s.stage === "transcribe" && s.status === "succeeded",
+    );
+    const showTranscriptPreview = transcribeSucceeded;
+
+    const { data: transcription, isLoading: transcriptionLoading } = useTranscription(projectId, {
+        enabled: showTranscriptPreview,
+    });
+    const { data: videoAsset } = useProjectVideoAsset(projectId, {
+        enabled: showTranscriptPreview,
+    });
+    const failedVideoSrc = videoAsset ? endpoints.assetContent(videoAsset.assetId) : undefined;
+    const failedVideoRef = useRef<VideoPlayerRef>(null);
+    const [failedCurrentTimeMs, setFailedCurrentTimeMs] = useState(0);
+    const [isFailedTranscriptExpanded, setIsFailedTranscriptExpanded] = useState(true);
+
+    const handleFailedSeek = (timeMs: number) => {
+        failedVideoRef.current?.seekTo(timeMs);
+        failedVideoRef.current?.play();
+    };
+
+    // When the job query permanently fails (e.g., job doesn't exist or backend is
+    // unreachable), stop showing an infinite loading spinner and display a clear
+    // error message instead.
+    if (isError && !job) {
+        return (
+            <ResultLayout>
+                <div className="flex flex-col items-center justify-center min-h-[55vh] max-w-4xl mx-auto px-8 py-10 w-full space-y-8">
+                    <div className="w-full max-w-lg rounded-xl border border-amber-200 bg-amber-50 p-6 text-amber-900">
+                        <p className="text-base font-semibold">{t("progress.backendUnreachable")}</p>
+                    </div>
+                </div>
+            </ResultLayout>
+        );
+    }
+
     return (
         <ResultLayout>
             <AnalysisProgressPanel
@@ -127,7 +185,53 @@ function JobProgress({ jobId, projectId }: { jobId: string; projectId: string })
                 isResuming={isResuming}
                 isCanceling={isCanceling}
                 actionError={actionError}
+                backendUnreachable={backendUnreachable}
+                download={download}
             />
+
+            {showTranscriptPreview && (
+                <section className="mt-6">
+                    <div className="bg-white rounded-xl border border-stone-200 shadow-sm p-4">
+                        <h2 className="text-lg font-semibold text-stone-900 mb-3">
+                            {t("transcript.title")}
+                        </h2>
+                        <div className="bg-black rounded-lg mb-4">
+                            <VideoPlayer
+                                ref={failedVideoRef}
+                                src={failedVideoSrc}
+                                onTimeUpdate={setFailedCurrentTimeMs}
+                            />
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => setIsFailedTranscriptExpanded((v) => !v)}
+                            className="flex items-center justify-between w-full px-4 py-3 text-sm font-semibold text-stone-800 hover:bg-stone-50 transition-colors border border-stone-200 rounded-lg"
+                        >
+                            <span className="flex items-center gap-2">
+                                <Captions className="w-4 h-4 text-stone-400" />
+                                {t("transcript.title")}
+                            </span>
+                            <span className="text-stone-400">
+                                {isFailedTranscriptExpanded ? (
+                                    <ChevronDown className="w-4 h-4" />
+                                ) : (
+                                    <ChevronRight className="w-4 h-4" />
+                                )}
+                            </span>
+                        </button>
+                        {isFailedTranscriptExpanded && (
+                            <div className="h-72 border border-stone-200 rounded-b-lg overflow-hidden mt-2">
+                                <TranscriptionPanel
+                                    segments={transcription?.segments ?? []}
+                                    currentTimeMs={failedCurrentTimeMs}
+                                    onSegmentClick={handleFailedSeek}
+                                    isLoading={transcriptionLoading}
+                                />
+                            </div>
+                        )}
+                    </div>
+                </section>
+            )}
         </ResultLayout>
     );
 }
@@ -159,6 +263,24 @@ export default function ResultPage() {
     });
     const discoveredJobId = projectDetail?.latestJobId;
 
+    // 结果页关联的 job（用于步骤卡片/重新生成）
+    const resultJobId = projectDetail?.latestJobId;
+    const hasResult = !!result;
+    useJobSse({
+        jobId: resultJobId ?? "",
+        enabled: hasResult && !!resultJobId,
+    });
+    const { data: resultJob } = useJobQueryWithOptions(resultJobId ?? "", {
+        enabled: hasResult && !!resultJobId,
+        pollingEnabled: true,
+    });
+    const resultJobRunning = resultJob?.status === "running" || resultJob?.status === "queued";
+
+    // Raw per-sentence transcript (transcript.json based) for the transcript panel.
+    const { data: transcription, isLoading: transcriptionLoading } = useTranscription(projectId, {
+        enabled: !!result,
+    });
+
     // Refs
     const videoPlayerRef = useRef<VideoPlayerRef>(null);
     const noteEditorRef = useRef<NoteEditorRef>(null);
@@ -174,6 +296,8 @@ export default function ResultPage() {
     // State
     const [isFloatingVisible, setIsFloatingVisible] = useState(false);
     const [isDismissed, setIsDismissed] = useState(false); // Track if user dismissed the floating player
+    const [currentTimeMs, setCurrentTimeMs] = useState(0);
+    const [isTranscriptExpanded, setIsTranscriptExpanded] = useState(true);
     const activeTabParam = searchParams?.get("tab");
     const activeTab: "mindmap" | "chat" | "exercises" =
         activeTabParam === "chat" || activeTabParam === "exercises" || activeTabParam === "mindmap"
@@ -255,12 +379,27 @@ export default function ResultPage() {
 
     // 1. If we have a result, show the dashboard (Happy path)
     if (result) {
+        // 若关联 job 仍在运行（如用户重跑某步骤），切回进度视图
+        if (resultJobRunning && resultJob) {
+            return <JobProgress jobId={resultJob.jobId} projectId={projectId} />;
+        }
+
         // 获取视频资源 URL
         const videoAsset = result.assetRefs?.find((ref) => ref.kind === "video");
         const videoSrc = videoAsset ? endpoints.assetContent(videoAsset.assetId) : undefined;
 
         return (
             <ResultLayout>
+
+                {/* 处理步骤卡片（可单独重新生成） */}
+                {resultJob && (
+                    <section className="mb-6">
+                        <h2 className="text-lg font-semibold text-stone-900 mb-3">
+                            {t("stepsTitle")}
+                        </h2>
+                        <AnalysisStepCards job={resultJob} jobRunning={false} canRerun />
+                    </section>
+                )}
 
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 min-h-screen pb-20">
                     {/* Left Pane: Tabs (Mindmap | Chat | Exercises) */}
@@ -318,15 +457,16 @@ export default function ResultPage() {
                     </div>
 
                     {/* Right Pane: Video + Note - Independent Scroll */}
-                    <div className="flex flex-col space-y-6 lg:sticky lg:top-6 lg:h-[calc(100vh-3rem)] overflow-y-auto pb-10 [&::-webkit-scrollbar]:hidden [-ms-overflow-style:none] [scrollbar-width:none]">
+                    <div className="flex flex-col space-y-6 lg:sticky lg:top-6 lg:h-[calc(100vh-3rem)] overflow-y-auto overscroll-contain pb-10 [&::-webkit-scrollbar]:hidden [-ms-overflow-style:none] [scrollbar-width:none]">
                         {/* Video Player Container */}
                         <div
                             ref={playerContainerCallbackRef}
-                            className={`shrink-0 bg-black rounded-xl overflow-hidden shadow-lg border border-stone-800 transition-opacity duration-300 ${isFloatingVisible ? 'opacity-20 pointer-events-none grayscale' : 'opacity-100'}`}
+                            className={`shrink-0 bg-black rounded-xl shadow-lg border border-stone-800 transition-opacity duration-300 ${isFloatingVisible ? 'opacity-20 pointer-events-none grayscale' : 'opacity-100'}`}
                         >
                             <VideoPlayer
                                 ref={videoPlayerCallbackRef}
                                 src={videoSrc}
+                                onTimeUpdate={setCurrentTimeMs}
                             />
                         </div>
 
@@ -342,6 +482,37 @@ export default function ResultPage() {
                                 onSaveSuccess={() => console.log("ContentBlocks saved successfully")}
                                 onSaveError={(error) => console.error("Failed to save content blocks:", error instanceof Error ? error.message : error)}
                             />
+                        </div>
+
+                        {/* Transcript Panel (raw per-sentence transcript with timestamps) */}
+                        <div className="bg-white rounded-xl border border-stone-200 shadow-sm flex-none flex flex-col overflow-hidden">
+                            <button
+                                type="button"
+                                onClick={() => setIsTranscriptExpanded((v) => !v)}
+                                className="flex items-center justify-between px-4 py-3 text-sm font-semibold text-stone-800 hover:bg-stone-50 transition-colors"
+                            >
+                                <span className="flex items-center gap-2">
+                                    <Captions className="w-4 h-4 text-stone-400" />
+                                    {t("transcript.title")}
+                                </span>
+                                <span className="text-stone-400">
+                                    {isTranscriptExpanded ? (
+                                        <ChevronDown className="w-4 h-4" />
+                                    ) : (
+                                        <ChevronRight className="w-4 h-4" />
+                                    )}
+                                </span>
+                            </button>
+                            {isTranscriptExpanded && (
+                                <div className="h-72 border-t border-stone-100">
+                                    <TranscriptionPanel
+                                        segments={transcription?.segments ?? []}
+                                        currentTimeMs={currentTimeMs}
+                                        onSegmentClick={handleSeek}
+                                        isLoading={transcriptionLoading}
+                                    />
+                                </div>
+                            )}
                         </div>
                     </div>
                 </div>

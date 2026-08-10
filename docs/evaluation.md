@@ -1,4 +1,4 @@
-# Video Helper 评估体系
+# Video Helper Pro 评估体系
 
 面向开源单机部署的量化评估：不依赖 Prometheus，复用 `DATA_DIR` + SQLite + benchmark 脚本。
 

@@ -157,7 +157,16 @@ export function ProjectCard({
                 />
                 {project.updatedAtMs ? (
                     <p className="mt-2 2xl:mt-4 text-xs 2xl:text-sm text-stone-500">
-                        {labels.updated} {new Date(project.updatedAtMs).toLocaleDateString()}
+                        {labels.updated}{" "}
+                        {new Date(project.updatedAtMs).toLocaleString("zh-CN", {
+                            hour12: false,
+                            year: "numeric",
+                            month: "numeric",
+                            day: "numeric",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                            second: "2-digit",
+                        })}
                     </p>
                 ) : null}
             </div>

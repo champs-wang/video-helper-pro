@@ -1,4 +1,4 @@
-# Video Helper Desktop — 打包与发布指南
+# Video Helper Pro Desktop — 打包与发布指南
 
 ## ⚡ 一键打包（推荐）
 
@@ -7,7 +7,7 @@
 powershell -ExecutionPolicy Bypass -File apps\desktop\scripts\build-all.ps1
 ```
 
-打包完成后，安装包位于：`apps/desktop/release/Video Helper Setup *.exe`
+打包完成后，安装包位于：`apps/desktop/release/Video Helper Pro Setup *.exe`
 
 ---
 
@@ -116,7 +116,7 @@ cd apps\desktop
 pnpm build
 ```
 
-产物：`apps/desktop/release/Video Helper Setup <version>.exe`（NSIS 安装包）
+产物：`apps/desktop/release/Video Helper Pro Setup <version>.exe`（NSIS 安装包）
 
 ---
 
@@ -156,8 +156,8 @@ powershell -ExecutionPolicy Bypass -File apps\desktop\scripts\build-all.ps1
 > pnpm compile && npx electron-builder --publish always
 > ```
 > `--publish always` 会自动在 GitHub 仓库创建 Draft Release，并上传以下文件：
-> - `Video Helper Setup <version>.exe`（安装包）
-> - `Video Helper Setup <version>.exe.blockmap`（差量更新元数据）
+> - `Video Helper Pro Setup <version>.exe`（安装包）
+> - `Video Helper Pro Setup <version>.exe.blockmap`（差量更新元数据）
 > - `latest.yml`（客户端更新索引，最关键）
 
 #### Step C：在 GitHub 发布 Release
@@ -194,9 +194,9 @@ powershell -ExecutionPolicy Bypass -File apps\desktop\scripts\build-all.ps1
 
 ### 安装步骤
 
-1. 双击 `Video Helper Setup <version>.exe`
+1. 双击 `Video Helper Pro Setup <version>.exe`
 2. 按照安装向导完成安装（可自定义安装目录）
-3. 安装完成后桌面会出现 `Video Helper` 快捷方式
+3. 安装完成后桌面会出现 `Video Helper Pro` 快捷方式
 
 ### 首次使用配置
 
@@ -269,7 +269,7 @@ git push origin v0.1.0
 ```
 
 3. 等待 Actions 全部通过后，在 GitHub -> Releases 会看到自动创建的 Release，并包含：
-	 - Windows：`Video Helper Setup *.exe`
+	 - Windows：`Video Helper Pro Setup *.exe`
 	 - macOS：`.dmg` / `.zip`
 	 - Linux：`.AppImage` / `.tar.gz`
 

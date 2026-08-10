@@ -7,7 +7,7 @@
 
 ## 1. 项目是什么
 
-**Video Helper** 是基于 AI 的**智能视频学习助手**（Monorepo）：
+**Video Helper Pro** 是基于 AI 的**智能视频学习助手**（Monorepo）：
 
 - 输入：视频 URL（B 站 / YouTube / TikTok 等，经 `yt-dlp`）或本地上传（MP4/MKV 等）
 - 流水线：下载/落盘 → 语音转写（`faster-whisper`）→ LLM 结构化分析 → 关键帧抽取（FFmpeg）→ 持久化 **Result**

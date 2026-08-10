@@ -2,7 +2,7 @@ import { app, BrowserWindow, shell, Menu, ipcMain, utilityProcess, dialog } from
 import { spawn, ChildProcess } from 'child_process';
 import * as path from 'path';
 import * as http from 'http';
-import { accessSync, appendFileSync, mkdirSync, existsSync, renameSync, cpSync, readdirSync } from 'fs';
+import { accessSync, appendFileSync, mkdirSync, existsSync, renameSync, cpSync, readdirSync, readFileSync, writeFileSync } from 'fs';
 import { autoUpdater } from 'electron-updater';
 
 // ─── State ──────────────────────────────────────────────────────────────────
@@ -125,6 +125,22 @@ if (!gotTheLock) {
         safeLog('main', `appName=${app.getName()}`);
         safeLog('main', `userData=${app.getPath('userData')}`);
         safeLog('main', `dataDir=${path.join(app.getPath('userData'), 'data')}`);
+
+        // ── Auto-launch on system startup (default: enabled) ────────────────
+        const configPath = path.join(app.getPath('userData'), 'config.json');
+        let storedConfig: Record<string, any> = {};
+        try {
+            if (existsSync(configPath)) {
+                storedConfig = JSON.parse(readFileSync(configPath, 'utf-8'));
+            }
+        } catch { /* ignore parse errors */}
+        const autoLaunchEnabled = storedConfig.autoLaunchEnabled !== false; // default true
+        app.setLoginItemSettings({
+            openAtLogin: autoLaunchEnabled,
+            path: process.execPath,
+            args: [],
+        });
+        safeLog('main', `autoLaunchEnabled=${autoLaunchEnabled}`);
 
         // Open window immediately to show loading screen
         createWindow();
@@ -462,7 +478,7 @@ function createWindow(): void {
     mainWindow = new BrowserWindow({
         width: 1440, height: 900,
         minWidth: 1024, minHeight: 600,
-        title: 'Video Helper',
+        title: 'Video Helper Pro',
         icon: getWindowIconPath(),
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
@@ -553,7 +569,7 @@ function getLoadingHtml(): string {
 <html lang="zh">
 <head>
     <meta charset="UTF-8">
-    <title>Video Helper - 正在启动</title>
+    <title>Video Helper Pro - 正在启动</title>
     <style>
         body { margin: 0; background: #09090b; color: #fafafa; font-family: system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; overflow: hidden; }
         .spinner { border: 3px solid rgba(255, 255, 255, 0.1); border-top-color: #fafafa; border-radius: 50%; width: 32px; height: 32px; animation: spin 1s linear infinite; margin-bottom: 24px; }
@@ -564,7 +580,7 @@ function getLoadingHtml(): string {
 </head>
 <body>
     <div class="spinner"></div>
-    <h1>Video Helper</h1>
+    <h1>Video Helper Pro</h1>
     <p>正在启动服务，请稍候...</p>
 </body>
 </html>
@@ -577,7 +593,7 @@ function getErrorHtml(errorMsg: string): string {
 <html lang="zh">
 <head>
     <meta charset="UTF-8">
-    <title>Video Helper - 启动失败</title>
+    <title>Video Helper Pro - 启动失败</title>
     <style>
         body { margin: 0; background: #09090b; color: #fafafa; font-family: system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; overflow: hidden; }
         .icon { width: 48px; height: 48px; min-width: 48px; background: rgba(239, 68, 68, 0.1); color: #ef4444; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 24px; font-weight: bold; margin-bottom: 24px; }
@@ -637,6 +653,40 @@ ipcMain.handle('relaunch-app', () => {
     shutdownSubprocesses();
     app.relaunch();
     app.exit(0);
+});
+
+// ── Auto-launch (IPC) ──────────────────────────────────────────────────────
+ipcMain.handle('get-auto-launch', () => {
+    const settings = app.getLoginItemSettings();
+    return settings.openAtLogin;
+});
+
+ipcMain.handle('set-auto-launch', (_e, enabled: boolean) => {
+    app.setLoginItemSettings({
+        openAtLogin: enabled,
+        path: process.execPath,
+        args: [],
+    });
+    // Persist to config
+    const configPath = path.join(app.getPath('userData'), 'config.json');
+    let config: Record<string, any> = {};
+    try {
+        if (existsSync(configPath)) {
+            config = JSON.parse(readFileSync(configPath, 'utf-8'));
+        }
+    } catch { /* ignore */}
+    config.autoLaunchEnabled = enabled;
+    writeFileSync(configPath, JSON.stringify(config, null, 2));
+    return enabled;
+});
+
+ipcMain.handle('select-folder', async () => {
+    const result = await dialog.showOpenDialog({
+        properties: ['openDirectory'],
+        title: '选择文件夹',
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    return result.filePaths[0];
 });
 
 // ─── Auto Updater ─────────────────────────────────────────────────────────────
@@ -705,7 +755,7 @@ function initAutoUpdater(): void {
         dialog
             .showMessageBox({
                 type: 'info',
-                title: 'Video Helper 更新已就绪',
+                title: 'Video Helper Pro 更新已就绪',
                 message: `已下载更新版本 ${info.version}`,
                 detail: '是否现在重启并安装更新？',
                 buttons: ['立即重启安装', '稍后'],

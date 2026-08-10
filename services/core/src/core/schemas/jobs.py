@@ -10,6 +10,19 @@ from core.contracts.stages import PublicStage
 JobStatus = Literal["queued", "running", "succeeded", "failed", "canceled"]
 
 
+class JobStepDTO(BaseModel):
+    """Per-step status/duration exposed to the frontend."""
+
+    stage: PublicStage
+    status: Literal["pending", "running", "succeeded", "failed", "skipped"] | str
+    startedAtMs: int | None = None
+    finishedAtMs: int | None = None
+    durationMs: int | None = None
+    timeoutS: float | None = None
+    error: dict[str, Any] | None = None
+    attempt: int = 0
+
+
 class JobDTO(BaseModel):
     jobId: str
     projectId: str
@@ -22,6 +35,7 @@ class JobDTO(BaseModel):
     startedAtMs: int | None = None
     finishedAtMs: int | None = None
     updatedAtMs: int
+    steps: list[JobStepDTO] | None = None
 
 
 class CreateJobRequest(BaseModel):
@@ -42,3 +56,9 @@ class JobCreatedDTO(BaseModel):
 
 class ResumeProjectJobRequest(BaseModel):
     jobId: str | None = None
+
+
+class RerunStepRequest(BaseModel):
+    """Rerun a single pipeline step (public stage) and its downstream steps."""
+
+    stage: PublicStage

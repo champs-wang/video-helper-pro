@@ -4,8 +4,38 @@ import uuid
 
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
+from core.contracts.stages import PUBLIC_STAGES_ORDER
 from core.db.models.job import Job
+
+
+def _normalize_running_steps_for_terminal_status(*, job: Job, final_status: str, now_ms: int) -> None:
+    """Enforce the invariant: no step may stay 'running' once the job reaches a
+    terminal status (succeeded/failed/canceled).
+
+    The pipeline is sequential — reaching the terminal marker means every step
+    has actually settled. A step left in 'running' is a stale record (e.g. left
+    behind by a worker restart/requeue). Leaving it 'running' while the job is
+    marked succeeded/failed breaks the invariant "a running step implies a
+    running job", which also makes the step-stop endpoint return a confusing
+    409 while the UI still shows the step as running.
+    """
+    steps = job.steps if isinstance(job.steps, dict) else {}
+    changed = False
+    for stage in PUBLIC_STAGES_ORDER:
+        rec = steps.get(stage.value)
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("status") or "") != "running":
+            continue
+        rec["status"] = final_status
+        if rec.get("finishedAtMs") is None:
+            rec["finishedAtMs"] = now_ms
+        changed = True
+    if changed:
+        job.steps = steps
+        flag_modified(job, "steps")
 
 
 def count_running_jobs(session: Session) -> int:
@@ -90,6 +120,7 @@ def mark_job_succeeded(session: Session, *, job_id: str, now_ms: int) -> None:
     job = session.get(Job, job_id)
     if job is None:
         return
+    _normalize_running_steps_for_terminal_status(job=job, final_status="succeeded", now_ms=now_ms)
     job.status = "succeeded"
     job.progress = 1.0
     job.finished_at_ms = now_ms
@@ -102,6 +133,7 @@ def mark_job_failed(session: Session, *, job_id: str, now_ms: int, error: dict) 
     job = session.get(Job, job_id)
     if job is None:
         return
+    _normalize_running_steps_for_terminal_status(job=job, final_status="failed", now_ms=now_ms)
     job.status = "failed"
     job.error = error
     job.finished_at_ms = now_ms

@@ -182,6 +182,7 @@ def repair_json_with_llm(
 	max_attempts: int = DEFAULT_MAX_REPAIR_ATTEMPTS,
 	log_scope: str | None = None,
 	on_request_ready: Callable[[dict], None] | None = None,
+	should_cancel: Callable[[], bool] | None = None,
 ) -> dict:
 	t_start = time.perf_counter()
 	repair_task = repair_task_name or f"{task_name}_repair"
@@ -235,7 +236,7 @@ def repair_json_with_llm(
 		}
 
 		try:
-			repaired = provider.generate_json(repair_task, {"messages": request["messages"]})
+			repaired = provider.generate_json(repair_task, {"messages": request["messages"]}, should_cancel=should_cancel)
 		except AnalyzeError as exc:
 			details = dict(exc.details or {})
 			raw_text = _read_dump_ref_text(details.get("dumpRef"))

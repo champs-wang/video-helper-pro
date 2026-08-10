@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { queryKeys } from "./queryKeys";
-import { fetchJob, fetchJobLogs, cancelJob, retryJob } from "./jobApi";
-import type { Job, LogsResponse } from "../contracts/types";
+import { fetchJob, fetchJobLogs, cancelJob, retryJob, rerunJobStep, stopJobStep } from "./jobApi";
+import type { Job, LogsResponse, PublicStage } from "../contracts/types";
 
 export interface JobQueryOptions {
     enabled?: boolean;
@@ -45,6 +45,10 @@ export function useJobQueryWithOptions(jobId: string, options?: JobQueryOptions)
         queryKey: queryKeys.job(jobId),
         queryFn: () => fetchJob(jobId),
         enabled,
+        // Disable automatic retries so `failureCount` mirrors consecutive poll
+        // failures 1:1 (the page uses it to surface "backend unreachable").
+        // Polling keeps running and recovers automatically on the next success.
+        retry: false,
         refetchInterval: (query) => {
             if (!pollingEnabled) return false;
 
@@ -110,6 +114,34 @@ export function useRetryJobMutation(jobId: string) {
         mutationFn: () => retryJob(jobId),
         onSuccess: () => {
             // Invalidate job query to refetch new status
+            queryClient.invalidateQueries({ queryKey: queryKeys.job(jobId) });
+        },
+    });
+}
+
+/**
+ * Mutation hook for rerunning a single step of a job
+ */
+export function useRerunJobStepMutation(jobId: string) {
+    const queryClient = useQueryClient();
+
+    return useMutation({
+        mutationFn: (stage: PublicStage) => rerunJobStep(jobId, stage),
+        onSuccess: () => {
+            queryClient.invalidateQueries({ queryKey: queryKeys.job(jobId) });
+        },
+    });
+}
+
+/**
+ * Mutation hook for stopping a single running step of a job
+ */
+export function useStopJobStepMutation(jobId: string) {
+    const queryClient = useQueryClient();
+
+    return useMutation({
+        mutationFn: (stage: PublicStage) => stopJobStep(jobId, stage),
+        onSuccess: () => {
             queryClient.invalidateQueries({ queryKey: queryKeys.job(jobId) });
         },
     });

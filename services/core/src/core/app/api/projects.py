@@ -1,4 +1,6 @@
+import logging
 import shutil
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -9,6 +11,7 @@ from core.contracts.error_codes import ErrorCode
 from core.contracts.error_envelope import build_error_envelope
 from core.db.models.job import Job
 from core.db.models.project import Project
+from core.db.repositories.app_settings import get_app_setting
 from core.db.repositories.categories import get_category_by_id, get_category_names_by_ids
 from core.db.repositories.projects import (
     batch_update_project_categories,
@@ -25,12 +28,30 @@ from core.schemas.projects import (
     ProjectDTO,
     ProjectsPageDTO,
 )
-from core.storage.safe_paths import PathTraversalBlockedError, resolve_under_data_dir, validate_single_dir_name
+from core.storage.safe_paths import (
+    PathTraversalBlockedError,
+    resolve_under_base,
+    resolve_under_data_dir,
+    validate_single_dir_name,
+)
 
 
 router = APIRouter(tags=["projects"])
 
+logger = logging.getLogger(__name__)
+
 BATCH_CATEGORY_MAX = 100
+
+
+def _safe_dir_name(name: str) -> str:
+    """Sanitize a project title for use as a directory name.
+
+    Must stay in sync with transcribe_real._safe_dir_name and
+    obsidian_exporter's safe_title so deletion targets the same
+    directories used for downloads/exports.
+    """
+    safe = "".join(c if c.isalnum() or c in "._- " else "_" for c in name).strip()
+    return safe[:80].rstrip(" .") or "untitled"
 
 
 def _get_latest_job_id(session: Session, project_id: str) -> str | None:
@@ -231,10 +252,11 @@ def delete_project(project_id: str, request: Request, session: Session = Depends
             ),
         )
 
-    session.execute(delete(Job).where(Job.project_id == project_id))
-    session.execute(delete(Project).where(Project.project_id == project_id))
-    session.commit()
+    # 1. Remove on-disk artifacts BEFORE DB rows, so a failed filesystem
+    #    cleanup leaves the project record intact and the delete retryable.
+    cleanup_failures: list[str] = []
 
+    # 1a. DATA_DIR project directory (artifacts / jobs).
     try:
         validate_single_dir_name(project_id)
         project_dir = resolve_under_data_dir(project_id)
@@ -273,5 +295,38 @@ def delete_project(project_id: str, request: Request, session: Session = Depends
                 request_id=getattr(request.state, "request_id", None),
             ),
         )
+
+    # 1b. External project directory: Obsidian vault.
+    #     Named after the sanitized project title (same rule as downloads/exports).
+    dir_name = _safe_dir_name(project.title) if (project.title and project.title.strip()) else project_id
+    for setting_key, label in (
+        ("obsidian_vault_path", "Obsidian 笔记目录"),
+    ):
+        base = (get_app_setting(session, setting_key) or "").strip()
+        if not base:
+            continue
+        try:
+            target = resolve_under_base(base, dir_name)
+            if target.exists():
+                shutil.rmtree(target)
+        except (PathTraversalBlockedError, PermissionError, OSError) as e:
+            cleanup_failures.append(f"{label}({base}): {e}")
+
+    if cleanup_failures:
+        logger.warning("Project %s cleanup incomplete: %s", project_id, "; ".join(cleanup_failures))
+        return JSONResponse(
+            status_code=500,
+            content=build_error_envelope(
+                code=ErrorCode.FILESYSTEM_PERMISSION_DENIED,
+                message="Failed to delete project files",
+                details={"projectId": project_id, "failures": cleanup_failures},
+                request_id=getattr(request.state, "request_id", None),
+            ),
+        )
+
+    # 2. Remove DB records only after files are gone.
+    session.execute(delete(Job).where(Job.project_id == project_id))
+    session.execute(delete(Project).where(Project.project_id == project_id))
+    session.commit()
 
     return DeleteProjectResponseDTO(ok=True)

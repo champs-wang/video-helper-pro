@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Backend packaging script for Video Helper Desktop.
+Backend packaging script for Video Helper Pro Desktop.
 
 Steps:
   1. Install PyInstaller into the venv (via uv)
@@ -175,7 +175,7 @@ def run(cmd: list[str], cwd: Path = CORE_DIR) -> None:
 
 def main() -> None:
     print("=" * 60)
-    print("  Video Helper — Backend Packaging (PyInstaller)")
+    print("  Video Helper Pro — Backend Packaging (PyInstaller)")
     print("=" * 60)
 
     # 1. Install PyInstaller

@@ -1056,7 +1056,53 @@ def transcribe_with_faster_whisper(
 					pass
 
 				segments_iter, info = model.transcribe(str(audio_path), **transcribe_kwargs)
-				break
+
+				# Collect segments immediately so we can detect empty VAD results
+				# and fall back to vad_filter=False without re-entering transcribe
+				info_language_nested = getattr(info, "language", None)
+				if not isinstance(info_language_nested, str) or not info_language_nested:
+					info_language_nested = None
+				collected_segments: list[AsrSegment] = []
+				last_end_nested = 0
+				try:
+					for seg in segments_iter:
+						start_ms = _sec_to_ms(getattr(seg, "start", None))
+						end_ms = _sec_to_ms(getattr(seg, "end", None))
+						text = getattr(seg, "text", "")
+						if not isinstance(text, str):
+							text = str(text)
+						text = text.strip()
+						if end_ms <= start_ms:
+							continue
+						if start_ms < last_end_nested:
+							start_ms = last_end_nested
+							if end_ms <= start_ms:
+								continue
+						collected_segments.append(AsrSegment(start_ms=start_ms, end_ms=end_ms, text=text))
+						last_end_nested = end_ms
+				except Exception as e:
+					raise AsrError(
+						"content_error", "ASR segment parse failed",
+						details={"type": type(e).__name__},
+					)
+
+				if collected_segments:
+					return AsrResult(
+						provider="faster-whisper",
+						language=info_language_nested,
+						segments=collected_segments,
+					)
+
+				# VAD filtered out all speech; retry once without VAD
+				if use_vad:
+					logger.info(
+						"asr vad_filter=true produced 0 segments; retrying without vad_filter (model=%s)",
+						model_size,
+					)
+					continue
+
+				# VAD was already off, nothing else to try
+				raise AsrError("content_error", "ASR produced empty transcript")
 			except MemoryError:
 				raise AsrError("resource_exhausted", "out of memory during ASR")
 			except Exception as e:
@@ -1119,39 +1165,7 @@ def transcribe_with_faster_whisper(
 					details={"type": err_type, "error": _scrub_error_text(str(e))[:300]},
 				)
 
-		if segments_iter is None or info is None:
-			raise AsrError("content_error", "ASR transcription failed", details={"type": "unknown"})
 
-		info_language = getattr(info, "language", None)
-		if not isinstance(info_language, str) or not info_language:
-			info_language = None
-
-		segments: list[AsrSegment] = []
-		last_end = 0
-		try:
-			for seg in segments_iter:
-				start_ms = _sec_to_ms(getattr(seg, "start", None))
-				end_ms = _sec_to_ms(getattr(seg, "end", None))
-				text = getattr(seg, "text", "")
-				if not isinstance(text, str):
-					text = str(text)
-				text = text.strip()
-				if end_ms <= start_ms:
-					continue
-				# Ensure monotonic non-decreasing timeline.
-				if start_ms < last_end:
-					start_ms = last_end
-					if end_ms <= start_ms:
-						continue
-				segments.append(AsrSegment(start_ms=start_ms, end_ms=end_ms, text=text))
-				last_end = end_ms
-		except Exception as e:
-			raise AsrError("content_error", "ASR segment parse failed", details={"type": type(e).__name__})
-
-		if not segments:
-			raise AsrError("content_error", "ASR produced empty transcript")
-
-		return AsrResult(provider="faster-whisper", language=info_language, segments=segments)
 
 	try:
 		return _run_attempt(device_for_attempt=device_n, compute_for_attempt=compute_n)

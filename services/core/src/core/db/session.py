@@ -117,6 +117,7 @@ def init_db() -> None:
 	from core.db.base import Base
 	from core.db.models.asset import Asset  # noqa: F401
 	from core.db.models.job import Job  # noqa: F401
+	from core.db.models.app_settings import AppSetting  # noqa: F401
 	from core.db.models.asr_settings import AsrActive, AsrCustomModel, AsrProfileSecret  # noqa: F401
 	from core.db.models.llm_settings import LLMActive, LLMProfileSecret, LLMProviderOverride  # noqa: F401
 	from core.db.models.project import Project  # noqa: F401

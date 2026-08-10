@@ -117,6 +117,30 @@ class YtdlpCookiesStatusDTO(BaseModel):
 	updatedAtMs: int | None = None
 
 
+# ─── Platform Cookies DTOs ──────────────────────────────────────────────────────
+
+# Maps platform id → (display_name, domain).  Add entries here when onboarding new platforms.
+_PLATFORM_COOKIE_INFO: dict[str, tuple[str, str]] = {
+	"douyin": ("抖音", "douyin.com"),
+	"bilibili": ("B站", "bilibili.com"),
+	"youtube": ("YouTube", "youtube.com"),
+	"xiaohongshu": ("小红书", "xiaohongshu.com"),
+	"kuaishou": ("快手", "kuaishou.com"),
+}
+
+
+class PlatformCookieStatusDTO(BaseModel):
+	platform: str
+	displayName: str
+	hasFile: bool
+	fileName: str | None = None
+	updatedAtMs: int | None = None
+
+
+class PlatformCookiesListDTO(BaseModel):
+	platforms: list[PlatformCookieStatusDTO]
+
+
 # ─── ASR Prefetch DTOs ───────────────────────────────────────────────────────
 
 
@@ -201,3 +225,14 @@ class AsrActiveTestDTO(BaseModel):
 
 class ProviderAsrTestRequestDTO(BaseModel):
 	modelId: str
+
+
+class AppSettingsDTO(BaseModel):
+	obsidianVaultPath: str = ""
+	# Per-step timeout in seconds keyed by PublicStage value.
+	stepTimeouts: dict[str, int] = {}
+
+
+class PutAppSettingsRequestDTO(BaseModel):
+	obsidianVaultPath: str | None = None
+	stepTimeouts: dict[str, int] | None = None

@@ -42,6 +42,12 @@ class Job(Base):
     transcript_ref: Mapped[str | None] = mapped_column(String, nullable=True)
     transcript_meta: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
+    # Per-step status bookkeeping for independent step management.
+    # JSON dict keyed by PublicStage value:
+    #   {stage: {status, startedAtMs, finishedAtMs, durationMs, error, attempt}}
+    # status ∈ pending | running | succeeded | failed
+    steps: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
     # Best-effort DB-backed claim/lease fields (avoid double consumption).
     claimed_by: Mapped[str | None] = mapped_column(String, nullable=True)
     claim_token: Mapped[str | None] = mapped_column(String, nullable=True)

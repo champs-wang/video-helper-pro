@@ -30,6 +30,16 @@ export interface ElectronAPI {
     installUpdate: () => Promise<void>;
     /** Relaunch the entire app (used by error page retry button) */
     relaunchApp: () => Promise<void>;
+
+    // ── Auto-launch ─────────────────────────────────────────────────────────
+    /** Get current auto-launch setting */
+    getAutoLaunch: () => Promise<boolean>;
+    /** Enable or disable auto-launch on system startup */
+    setAutoLaunch: (enabled: boolean) => Promise<boolean>;
+
+    // ── Folder selection ─────────────────────────────────────────────────────
+    /** Open native folder picker, returns selected path or null */
+    selectFolder: () => Promise<string | null>;
 }
 
 export type UpdateStatus = 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'error';
@@ -79,6 +89,9 @@ const electronAPI: ElectronAPI = {
 
     installUpdate: () => ipcRenderer.invoke('install-update'),
     relaunchApp: () => ipcRenderer.invoke('relaunch-app'),
+    getAutoLaunch: () => ipcRenderer.invoke('get-auto-launch'),
+    setAutoLaunch: (enabled: boolean) => ipcRenderer.invoke('set-auto-launch', enabled),
+    selectFolder: () => ipcRenderer.invoke('select-folder'),
 };
 
 // Expose to renderer under window.electronAPI

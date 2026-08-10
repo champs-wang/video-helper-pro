@@ -15,11 +15,15 @@ export const endpoints = {
     jobLogs: (jobId: string) => `${API_V1}/jobs/${jobId}/logs`,
     jobCancel: (jobId: string) => `${API_V1}/jobs/${jobId}/cancel`,
     jobRetry: (jobId: string) => `${API_V1}/jobs/${jobId}/retry`,
+    jobStepRerun: (jobId: string) => `${API_V1}/jobs/${jobId}/steps/rerun`,
+    jobStepStop: (jobId: string, stage: string) => `${API_V1}/jobs/${jobId}/steps/${stage}/stop`,
     projectJobResume: (projectId: string) => `${API_V1}/projects/${projectId}/jobs/resume`,
     // Results & Assets endpoints
     resultLatest: (projectId: string) => `${API_V1}/projects/${projectId}/results/latest`,
+    resultTranscription: (projectId: string) => `${API_V1}/projects/${projectId}/results/latest/transcription`,
     asset: (assetId: string) => `${API_V1}/assets/${assetId}`,
     assetContent: (assetId: string) => `${API_V1}/assets/${assetId}/content`,
+    projectVideoAsset: (projectId: string) => `${API_V1}/projects/${projectId}/video-asset`,
     // Editing endpoints (aligned with api.md Section 4)
     saveContentBlocks: (projectId: string) => `${API_V1}/projects/${projectId}/results/latest/content-blocks`,
     saveMindmap: (projectId: string) => `${API_V1}/projects/${projectId}/results/latest/mindmap`,
@@ -73,5 +77,14 @@ export const endpoints = {
     // yt-dlp Cookies
     ytdlpCookiesUpload: () => `${API_V1}/settings/ytdlp/cookies`,
     ytdlpCookiesStatus: () => `${API_V1}/settings/ytdlp/cookies/status`,
+    // Platform Cookies
+    platformCookiesList: () => `${API_V1}/settings/ytdlp/platform-cookies`,
+    platformCookiesStatus: (platform: string) => `${API_V1}/settings/ytdlp/platform-cookies/${platform}`,
+    platformCookiesUpload: (platform: string) => `${API_V1}/settings/ytdlp/platform-cookies/${platform}`,
+    platformCookiesDelete: (platform: string) => `${API_V1}/settings/ytdlp/platform-cookies/${platform}`,
+    platformCookiesExtract: (platform: string) => `${API_V1}/settings/ytdlp/platform-cookies/${platform}/extract`,
+    // App settings (Obsidian, video storage)
+    appSettings: () => `${API_V1}/settings/app`,
+    exportObsidian: () => `${API_V1}/results/export-obsidian`,
 };
 

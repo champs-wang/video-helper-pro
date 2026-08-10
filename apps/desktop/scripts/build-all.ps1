@@ -1,7 +1,7 @@
 #!/usr/bin/env pwsh
 <#
 .SYNOPSIS
-    Video Helper Desktop — 全流程生产打包脚本 (Windows)
+    Video Helper Pro Desktop — 全流程生产打包脚本 (Windows)
 
 .DESCRIPTION
     依次执行：
@@ -41,17 +41,17 @@ function Invoke-Step($cmd, $dir) {
 
 function Get-LatestInstaller($outDir) {
     if (-not (Test-Path $outDir)) { return $null }
-    $candidates = Get-ChildItem -Path $outDir -Filter "Video Helper Setup *.exe" -File -ErrorAction SilentlyContinue |
+    $candidates = Get-ChildItem -Path $outDir -Filter "Video Helper Pro Setup *.exe" -File -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime -Descending
     return ($candidates | Select-Object -First 1)
 }
 
 function Stop-DesktopAppIfRunning() {
-    Write-Host "Stopping running Video Helper related processes..." -ForegroundColor Yellow
+    Write-Host "Stopping running Video Helper Pro related processes..." -ForegroundColor Yellow
 
     # Most reliable on Windows: kill by image name + whole tree.
     $imageNames = @(
-        "Video Helper.exe",
+        "Video Helper Pro.exe",
         "backend.exe",
         "electron.exe",
         "app-builder.exe"
@@ -117,7 +117,7 @@ function Clear-StaleWinUnpacked() {
 
         if (Test-Path $target) {
             Write-Host "WARN: Failed to clean stale output: $target" -ForegroundColor Yellow
-            Write-Host "      A process is still holding a file handle (common culprits: Video Helper, Explorer preview pane, antivirus, VS Code watchers)." -ForegroundColor Yellow
+            Write-Host "      A process is still holding a file handle (common culprits: Video Helper Pro, Explorer preview pane, antivirus, VS Code watchers)." -ForegroundColor Yellow
             Write-Host "      Tip: resmon.exe -> CPU -> Associated Handles -> search for 'win-unpacked' or 'app.asar'." -ForegroundColor Yellow
             return $false
         }
@@ -167,7 +167,7 @@ function Clear-StaleNextStandalone() {
     }
 
     if (Test-Path $target) {
-        throw "Failed to clean stale Next standalone output: $target. A process is still holding a file handle (common culprits: Video Helper, node.exe/Next, VS Code file watchers, Explorer preview pane, antivirus).\n\nTo identify the locker: open Resource Monitor (resmon.exe) -> CPU -> Associated Handles -> search for 'standalone' and kill the shown process. Then re-run this script."
+        throw "Failed to clean stale Next standalone output: $target. A process is still holding a file handle (common culprits: Video Helper Pro, node.exe/Next, VS Code file watchers, Explorer preview pane, antivirus).\n\nTo identify the locker: open Resource Monitor (resmon.exe) -> CPU -> Associated Handles -> search for 'standalone' and kill the shown process. Then re-run this script."
     }
 }
 

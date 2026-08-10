@@ -18,6 +18,8 @@ export function FloatingPlayer({ videoElement, isVisible, onExpand, onClose }: F
     const [isPlaying, setIsPlaying] = useState(false);
     const [playbackRate, setPlaybackRate] = useState(1);
     const [showSpeedMenu, setShowSpeedMenu] = useState(false);
+    // 用户最近一次选择的倍速（用于对抗外部干扰写回）
+    const userPreferredRateRef = useRef(1);
     const [currentTime, setCurrentTime] = useState(0);
     const [duration, setDuration] = useState(0);
 
@@ -143,7 +145,19 @@ export function FloatingPlayer({ videoElement, isVisible, onExpand, onClose }: F
         // Add listeners to sync UI state
         const handlePlay = () => setIsPlaying(true);
         const handlePause = () => setIsPlaying(false);
-        const handleRateChange = () => setPlaybackRate(videoElement.playbackRate);
+        const handleRateChange = () => {
+            const rate = videoElement.playbackRate;
+            // 合法倍速选项（容差比较，避免浮点精度误判）
+            const validRates = [0.5, 1, 1.25, 1.5, 2];
+            const isLegal = validRates.some((r) => Math.abs(rate - r) < 0.01);
+            if (isLegal) {
+                setPlaybackRate(rate);
+            } else {
+                // 外部干扰（如浏览器倍速扩展写入 0.7），写回用户最近选择
+                videoElement.playbackRate = userPreferredRateRef.current;
+                setPlaybackRate(userPreferredRateRef.current);
+            }
+        };
         const handleTimeUpdate = () => {
             setCurrentTime(videoElement.currentTime);
             if (videoElement.duration) setDuration(videoElement.duration);
@@ -190,6 +204,7 @@ export function FloatingPlayer({ videoElement, isVisible, onExpand, onClose }: F
         e.stopPropagation();
         if (!videoElement) return;
         const video = videoElement;
+        userPreferredRateRef.current = rate;
         video.playbackRate = rate;
         setShowSpeedMenu(false);
     }
@@ -201,7 +216,7 @@ export function FloatingPlayer({ videoElement, isVisible, onExpand, onClose }: F
     const floatingContent = (
         <div
             ref={containerRef}
-            className="fixed z-[9999] shadow-2xl shadow-stone-900/50 rounded-lg overflow-hidden border border-stone-700 bg-black select-none"
+            className="fixed z-[9999] shadow-2xl shadow-stone-900/50 rounded-lg border border-stone-700 bg-black select-none"
             style={{
                 top: `${position.y}px`,
                 left: `${position.x}px`,
@@ -217,7 +232,7 @@ export function FloatingPlayer({ videoElement, isVisible, onExpand, onClose }: F
 
             {/* Video Mirror Container - Click to Play/Pause */}
             <div
-                className="floating-video-container w-full aspect-video bg-black cursor-pointer relative group overflow-hidden"
+                className="floating-video-container w-full aspect-video bg-black cursor-pointer relative group overflow-hidden rounded-t-lg"
                 onClick={handlePlayPause}
             >
                 {/* Mirror the video element without moving it */}

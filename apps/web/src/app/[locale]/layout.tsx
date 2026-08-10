@@ -19,7 +19,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Video Helper",
+  title: "Video Helper Pro",
   description: "AI-powered video analysis assistant",
 };
 

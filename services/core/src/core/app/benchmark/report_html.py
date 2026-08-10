@@ -579,7 +579,7 @@ def render_benchmark_report_html(report: Mapping[str, Any]) -> str:
 <head>
 	<meta charset="utf-8" />
 	<meta name="viewport" content="width=device-width, initial-scale=1" />
-	<title>{_esc(title)} · Video Helper 评测报告</title>
+	<title>{_esc(title)} · Video Helper Pro 评测报告</title>
 	<link rel="preconnect" href="https://fonts.googleapis.com" />
 	<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 	<link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&family=IBM+Plex+Mono:wght@400;500&family=Syne:wght@600;700&display=swap" rel="stylesheet" />
@@ -931,7 +931,7 @@ def render_benchmark_report_html(report: Mapping[str, Any]) -> str:
 	<div class="wrap">
 		<header class="hero">
 			<div>
-				<p class="eyebrow">Video Helper · L0–L3 评测</p>
+				<p class="eyebrow">Video Helper Pro · L0–L3 评测</p>
 				<h1>{_esc(title)}</h1>
 				<div class="hero-meta">
 					<span>Job {_esc(jm.get("jobId"))}</span>
