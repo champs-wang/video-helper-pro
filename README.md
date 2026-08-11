@@ -27,7 +27,11 @@
 
 This project adopts a full-stack Monorepo architecture and integrates advanced **LLM analysis pipelines**. Users simply provide a video link (e.g., Bilibili, YouTube, TikTok) or upload a local video, and the system automatically extracts core content, generating structured **Mind Maps** and **Key Summaries**.
 
-The core highlight lies in its outstanding **interactive linkage**: clicking on a mind map node precisely navigates to the corresponding key content module, and clicking on a content module can jump to the corresponding video segment. Additionally, the built-in AI assistant supports multi-turn Q&A and can generate practice questions based on video knowledge points to form a complete learning loop.
+The core highlight lies in its outstanding **interactive linkage**: clicking on a mind map node precisely navigates to the corresponding key content module, and clicking on a content module can jump to the corresponding video segment. The built-in AI assistant supports multi-turn Q&A and can generate practice questions based on video knowledge points to form a complete learning loop.
+
+**Obsidian Knowledge Base**: Analysis results can be automatically exported to your [[Obsidian]] Vault — mind maps, summaries, and keyframes are all auto-archived, turning video knowledge into a structured second brain.
+
+**Cross-Device Remote Ingest**: Once the service is running on your computer, any phone or tablet on the same LAN (or via tunneling) can submit video analysis tasks by visiting `http://{ip}:3000/ingest?url=video-link` in the browser. Results are automatically saved to Obsidian — accumulate knowledge anytime, anywhere.
 
 
 https://github.com/user-attachments/assets/1d3824b2-feec-40da-9dee-0b6c689e2a8a
@@ -42,6 +46,8 @@ https://github.com/user-attachments/assets/1d3824b2-feec-40da-9dee-0b6c689e2a8a
 - **AI Q&A**: Supports multi-turn dialogue with the user based on video context, explaining difficult points in depth.
 - **Quiz Canvas**: AI automatically generates questions based on video knowledge points, providing targeted practice and feedback.
 - **Flexible Editing**: Supports manual adjustment of mind map logic and summary content to customize personalized learning notes.
+- **Obsidian Integration**: One-click export to your Obsidian Vault — mind maps, notes, and keyframes are auto-archived to build a video knowledge second brain.
+- **Cross-Device Remote Ingest**: Submit video analysis tasks from any phone or tablet via `http://{ip}:3000/ingest?url=video-link` over LAN or tunneling.
 
 ### 🚀 Why Video Helper Pro?
 
@@ -104,7 +110,7 @@ Ideal for deploying on a server or anyone who wants a running instance without a
 
 ```bash
 git clone https://github.com/champs-wang/video-helper-pro.git
-cd video-helper
+cd video-helper-pro
 ```
 
 **2. Start services**
@@ -151,7 +157,7 @@ For contributors, developers who want to modify the code, or those running the f
 
 ```bash
 git clone https://github.com/champs-wang/video-helper-pro.git
-cd video-helper
+cd video-helper-pro
 ```
 
 #### 2. Start the backend
@@ -260,6 +266,9 @@ A: For long videos, we use a MapReduce strategy: the video content is split and 
 
 **Q: Do I have to use cloud ASR?**
 A: No. Local faster-whisper transcription works out of the box. If you enable cloud ASR in Settings and provide an API key, the pipeline prefers cloud services for speed and accuracy; when cloud is unavailable it can fall back to local transcription (fallback can be disabled in Settings). Enabling cloud ASR uploads audio to third-party services — consider privacy and billing.
+
+**Q: How do I submit video analysis from my phone?**
+A: Start Video Helper Pro on your computer, then ensure your phone is on the same LAN (or connected via tunneling). On your phone's browser, visit `http://<computer-IP>:3000/ingest?url=video-link` to submit a task. Computer IP can be found with `ipconfig` (Windows) or `ifconfig` (macOS/Linux). Results are automatically saved to Obsidian.
 
 
 ---

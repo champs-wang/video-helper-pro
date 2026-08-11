@@ -27,7 +27,11 @@
 
 本项目采用全栈 Monorepo 架构，集成了先进的 **LLM 分析流水线**。用户只需提供视频链接（如 Bilibili, YouTube, TikTok）或上传本地视频，系统即可自动提取核心内容，生成结构化的**思维导图**和**重点摘要**。
 
-核心亮点在于其出色的**联动交互能力**：点击思维导图节点可精准跳转至对应的重点内容，点击某模块的内容可以跳转至对应的视频片段。此外，内置的 AI 助手支持多轮问答，并能基于视频知识点生成练习题，形成完整的学习闭环。
+核心亮点在于其出色的**联动交互能力**：点击思维导图节点可精准跳转至对应的重点内容，点击某模块的内容可以跳转至对应的视频片段。内置的 AI 助手支持多轮问答，并能基于视频知识点生成练习题，形成完整的学习闭环。
+
+**Obsidian 知识库联动**：分析结果可自动导出到 [[Obsidian]] Vault，将视频笔记融入您的第二大脑知识库——思维导图、摘要、关键帧全部自动归档，实现视频知识的结构化沉淀与回溯。
+
+**跨设备远程接收**：电脑启动服务后，手机/平板在同一局域网或通过内网穿透，只需在浏览器访问 `http://{ip}:3000/ingest?url=视频链接` 即可远程投递视频分析任务，分析完成后自动存入 Obsidian — 随时随地积累知识。
 
 
 https://github.com/user-attachments/assets/708b6ee1-0e4f-4cf7-b153-b0c713d6331f
@@ -42,6 +46,8 @@ https://github.com/user-attachments/assets/708b6ee1-0e4f-4cf7-b153-b0c713d6331f
 - **AI 智能问答**: 基于视频内容的上下文，支持用户与 AI 进行多轮对话，深入解析疑难点。
 - **练习画布 (Quiz Canvas)**: AI 根据视频知识点自动出题，提供针对性练习与反馈。
 - **灵活编辑**: 支持用户手动调整思维导图结构与摘要内容，定制个性化学习笔记。
+- **Obsidian 知识库联动**: 分析结果一键导出到 Obsidian Vault，思维导图、笔记、关键帧自动归档，构建视频知识第二大脑。
+- **跨设备远程接收**: 手机/平板在同一局域网或通过内网穿透，浏览器访问 `http://{ip}:3000/ingest?url=视频链接` 即可远程提交视频分析任务。
 
 ### 🚀 为什么选择 Video Helper Pro？
 
@@ -104,7 +110,7 @@ https://github.com/user-attachments/assets/708b6ee1-0e4f-4cf7-b153-b0c713d6331f
 
 ```bash
 git clone https://github.com/champs-wang/video-helper-pro.git
-cd video-helper
+cd video-helper-pro
 ```
 
 **2. 启动服务**
@@ -154,7 +160,7 @@ $env:CORE_HOST_PORT="8001"; $env:WEB_HOST_PORT="3001"; docker compose up -d
 
 ```bash
 git clone https://github.com/champs-wang/video-helper-pro.git
-cd video-helper
+cd video-helper-pro
 ```
 
 #### 2. 启动后端
@@ -230,7 +236,7 @@ powershell -ExecutionPolicy Bypass -File apps\desktop\scripts\build-all.ps1
 ## 📂 目录结构
 
 ```graphql
-video-helper/
+video-helper-pro/
 ├── apps/
 │   ├── web/                # Next.js Frontend App
 │   └── desktop/            # Electron Desktop App
@@ -264,6 +270,9 @@ A: 对于长视频，我们采用 MapReduce 策略：先将视频内容进行拆
 
 **Q: 是否必须使用云端 ASR？**
 A: 不是。默认可在本地使用 faster-whisper 转写。若在设置中启用云端 ASR 并配置 API Key，系统会优先调用云端服务以提升速度与准确率；云端不可用时会自动降级到本地转写（可在设置中关闭 fallback）。启用云端时音频会上传至第三方，请注意隐私与费用。
+
+**Q: 如何用手机远程提交视频分析？**
+A: 在电脑上启动 Video Helper Pro 服务后，确保手机与电脑在同一局域网（或通过内网穿透），在手机浏览器访问 `http://<电脑IP>:3000/ingest?url=视频链接` 即可提交任务。电脑 IP 可通过 `ipconfig`（Windows）/ `ifconfig`（macOS/Linux）查看。分析完成后结果自动存入 Obsidian。
 
 
 ---
