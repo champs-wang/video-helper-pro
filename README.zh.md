@@ -92,7 +92,7 @@ https://github.com/user-attachments/assets/708b6ee1-0e4f-4cf7-b153-b0c713d6331f
 | Windows | MacOS | Linux |
 | :---: | :---: | :---: |
 | <img src="https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/windows.svg" width="36" height="36" alt="Windows" /> | <img src="https://simpleicons.org/icons/apple.svg" width="36" height="36" alt="macOS" /> | <img src="https://simpleicons.org/icons/linux.svg" width="36" height="36" alt="Linux" /> |
-| [Setup.exe](https://github.com/LDJ-creat/video-helper/releases/latest) | [dmg/zip](https://github.com/LDJ-creat/video-helper/releases/latest) | [AppImage](https://github.com/LDJ-creat/video-helper/releases/latest) |
+| [Setup.exe](https://github.com/champs-wang/video-helper-pro/releases/latest) | [dmg/zip](https://github.com/champs-wang/video-helper-pro/releases/latest) | [AppImage](https://github.com/champs-wang/video-helper-pro/releases/latest) |
 
 ---
 
@@ -103,7 +103,7 @@ https://github.com/user-attachments/assets/708b6ee1-0e4f-4cf7-b153-b0c713d6331f
 **1. 克隆项目**
 
 ```bash
-git clone https://github.com/LDJ-creat/video-helper.git
+git clone https://github.com/champs-wang/video-helper-pro.git
 cd video-helper
 ```
 
@@ -153,7 +153,7 @@ $env:CORE_HOST_PORT="8001"; $env:WEB_HOST_PORT="3001"; docker compose up -d
 #### 1. 克隆项目
 
 ```bash
-git clone https://github.com/LDJ-creat/video-helper.git
+git clone https://github.com/champs-wang/video-helper-pro.git
 cd video-helper
 ```
 
@@ -222,7 +222,7 @@ powershell -ExecutionPolicy Bypass -File apps\desktop\scripts\build-all.ps1
 
 使用指南：
 1. 下载本项目源码或者客户端。
-2. 下载并安装配套的独立 Skill 项目：[video-helper-skill](https://github.com/LDJ-creat/video-helper-skill)。
+2. 下载并安装配套的独立 Skill 项目：[video-helper-skill](https://github.com/champs-wang/video-helper-pro-skill)。
 3. 参考该 skill 项目中的文档使用方式，即可在您的 AI 编辑器中对视频进行分析，最后仍可通过本项目的 Web 端或桌面端访问并查看生成的知识点汇总和思维导图等内容。
 
 

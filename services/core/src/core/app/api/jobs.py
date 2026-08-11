@@ -850,6 +850,9 @@ def _job_to_dto(job: Job) -> JobDTO:
 					timeoutS=raw.get("timeoutS"),
 					error=raw.get("error"),
 					attempt=int(raw.get("attempt", 0) or 0),
+					model=raw.get("model") if isinstance(raw.get("model"), str) else None,
+					videoUrl=raw.get("videoUrl") if isinstance(raw.get("videoUrl"), str) else None,
+					source=raw.get("source") if isinstance(raw.get("source"), str) else None,
 				)
 			)
 	return JobDTO(

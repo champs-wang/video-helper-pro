@@ -32,6 +32,7 @@ from core.app.pipeline.keyframe_verify import (
     verify_keyframes_initial,
 )
 from core.app.pipeline.transcribe_real import map_transcribe_error, run_real_transcribe
+from core.asr.runtime import asr_runtime_for_jobs
 from core.contracts.error_codes import ErrorCode
 from core.contracts.stages import DEFAULT_STEP_TIMEOUTS_S, PUBLIC_STAGES_ORDER
 from core.db.session import get_sessionmaker
@@ -46,6 +47,7 @@ from core.db.repositories.job_queue import (
     requeue_running_jobs,
 )
 from core.db.repositories.app_settings import get_app_setting
+from core.db.repositories.llm_settings import get_llm_active
 from core.db.models.job import Job
 from core.db.models.asset import Asset
 from core.db.models.project import Project
@@ -424,6 +426,21 @@ def _source_video_ready(project: Project) -> bool:
     return isinstance(getattr(project, "source_path", None), str) and bool(project.source_path.strip())
 
 
+def _ingest_source_label(project: Project) -> str | None:
+    """Human-readable import source for the ingest step card.
+
+    URL projects expose the original URL (source_url); upload projects expose
+    the local relative path (source_path). Falls back to whichever is present.
+    """
+    url = getattr(project, "source_url", None)
+    if isinstance(url, str) and url.strip():
+        return url.strip()
+    rel = getattr(project, "source_path", None)
+    if isinstance(rel, str) and rel.strip():
+        return rel.strip()
+    return None
+
+
 def _step_timeout_for(*, session: Session, stage: str) -> float:
     default_s = DEFAULT_STEP_TIMEOUTS_S.get(stage, 600)
     try:
@@ -442,7 +459,37 @@ def _step_timeout_for(*, session: Session, stage: str) -> float:
     return float(default_s)
 
 
-def _step_begin(*, session: Session, job: Job, stage: str, timeout_s: float) -> None:
+def _asr_model_label(*, session: Session) -> str:
+    """Human-readable label for the ASR model used by the transcribe step."""
+    try:
+        runtime = asr_runtime_for_jobs(session)
+    except Exception:
+        return "unknown"
+    if getattr(runtime, "cloud_enabled", False) and getattr(runtime, "configured", False):
+        provider = getattr(runtime, "provider_id", "") or ""
+        model = getattr(runtime, "model_id", "") or ""
+        if provider and model:
+            return f"{provider} / {model}"
+    size = getattr(runtime, "local_model_size", "") or "base"
+    return f"faster-whisper-{size}"
+
+
+def _llm_model_label(*, session: Session) -> str:
+    """Human-readable label for the LLM model used by analyze / keyframes steps."""
+    try:
+        active = get_llm_active(session)
+    except Exception:
+        return "unknown"
+    if not isinstance(active, dict):
+        return "unknown"
+    provider = str(active.get("providerId") or "").strip()
+    model = str(active.get("modelId") or "").strip()
+    if not provider or not model:
+        return "unknown"
+    return f"{provider} / {model}"
+
+
+def _step_begin(*, session: Session, job: Job, stage: str, timeout_s: float, model: str | None = None) -> None:
     steps = _ensure_step_records(job)
     rec = steps.get(stage)
     if not isinstance(rec, dict):
@@ -455,6 +502,8 @@ def _step_begin(*, session: Session, job: Job, stage: str, timeout_s: float) -> 
     rec["error"] = None
     rec["attempt"] = int(rec.get("attempt") or 0) + 1
     rec["timeoutS"] = float(timeout_s)
+    if isinstance(model, str) and model:
+        rec["model"] = model
     job.steps = steps
     flag_modified(job, "steps")
     session.add(job)
@@ -502,7 +551,7 @@ def _step_check_stop(*, session: Session, job: Job, stage: str) -> None:
         raise StepStoppedError(stage=stage)
 
 
-def _step_succeed(*, session: Session, job: Job, stage: str) -> None:
+def _step_succeed(*, session: Session, job: Job, stage: str, video_url: str | None = None, source: str | None = None) -> None:
     steps = job.steps if isinstance(job.steps, dict) else {}
     rec = steps.get(stage)
     if not isinstance(rec, dict):
@@ -514,6 +563,10 @@ def _step_succeed(*, session: Session, job: Job, stage: str) -> None:
     rec["finishedAtMs"] = now_ms
     rec["durationMs"] = int(now_ms - started) if isinstance(started, int) else None
     rec["error"] = None
+    if isinstance(video_url, str) and video_url:
+        rec["videoUrl"] = video_url
+    if isinstance(source, str) and source:
+        rec["source"] = source
     job.steps = steps
     flag_modified(job, "steps")
     session.add(job)
@@ -821,7 +874,15 @@ class PipelineJobProcessor:
                 #   the video is guaranteed to be on disk.
                 if _step_should_run(job, "ingest"):
                     if _source_video_ready(project):
-                        _step_succeed(session=session, job=job, stage="ingest")
+                        video_asset_id = _ensure_source_video_asset(session=session, project=project)
+                        ingest_video_url = f"/api/v1/assets/{video_asset_id}/content" if video_asset_id else None
+                        _step_succeed(
+                            session=session,
+                            job=job,
+                            stage="ingest",
+                            video_url=ingest_video_url,
+                            source=_ingest_source_label(project),
+                        )
                         _log(
                             job_id=job.job_id,
                             project_id=job.project_id,
@@ -852,7 +913,13 @@ class PipelineJobProcessor:
                     session.add(job)
                     session.commit()
 
-                    _step_begin(session=session, job=job, stage="transcribe", timeout_s=_step_timeout_for(session=session, stage="transcribe"))
+                    _step_begin(
+                        session=session,
+                        job=job,
+                        stage="transcribe",
+                        timeout_s=_step_timeout_for(session=session, stage="transcribe"),
+                        model=_asr_model_label(session=session),
+                    )
 
                     _log(job_id=job.job_id, project_id=job.project_id, stage=job.stage, level="info", message="transcribe started")
 
@@ -975,7 +1042,15 @@ class PipelineJobProcessor:
                     # (including the optional yt-dlp download) succeeded; make
                     # sure the public ingest step reflects that.
                     if _step_should_run(job, "ingest"):
-                        _step_succeed(session=session, job=job, stage="ingest")
+                        video_asset_id = _ensure_source_video_asset(session=session, project=project)
+                        ingest_video_url = f"/api/v1/assets/{video_asset_id}/content" if video_asset_id else None
+                        _step_succeed(
+                            session=session,
+                            job=job,
+                            stage="ingest",
+                            video_url=ingest_video_url,
+                            source=_ingest_source_label(project),
+                        )
                         _log(
                             job_id=job.job_id,
                             project_id=job.project_id,
@@ -990,7 +1065,13 @@ class PipelineJobProcessor:
                 job.stage = "plan"
 
                 if _step_should_run(job, "analyze"):
-                    _step_begin(session=session, job=job, stage="analyze", timeout_s=_step_timeout_for(session=session, stage="analyze"))
+                    _step_begin(
+                        session=session,
+                        job=job,
+                        stage="analyze",
+                        timeout_s=_step_timeout_for(session=session, stage="analyze"),
+                        model=_llm_model_label(session=session),
+                    )
                     job.progress = max(job.progress or 0.0, 0.6)
                     job.updated_at_ms = _now_ms()
                     session.add(job)
@@ -1323,7 +1404,13 @@ class PipelineJobProcessor:
                 # ---- Keyframes (plan-driven) ----
 
                 if _step_should_run(job, "extract_keyframes"):
-                    _step_begin(session=session, job=job, stage="extract_keyframes", timeout_s=_step_timeout_for(session=session, stage="extract_keyframes"))
+                    _step_begin(
+                        session=session,
+                        job=job,
+                        stage="extract_keyframes",
+                        timeout_s=_step_timeout_for(session=session, stage="extract_keyframes"),
+                        model=_llm_model_label(session=session),
+                    )
                     if _abort_if_canceled(session=session, job=job, project_id=job.project_id, stage=job.stage):
                         return
                     job.stage = "keyframes"

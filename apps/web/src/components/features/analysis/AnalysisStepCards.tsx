@@ -112,6 +112,38 @@ function StepCard({ step, stage, jobRunning, canRerun, jobId }: StepCardProps) {
                         <span className="text-xs text-stone-400">({t("attempt", { n: attempt })})</span>
                     ) : null}
                 </div>
+                {step?.model ? (
+                    <p className="text-xs text-stone-500 mt-0.5 truncate" title={step.model}>
+                        {t("modelLabel")}: {step.model}
+                    </p>
+                ) : null}
+                {step?.source ? (
+                    /^https?:\/\//i.test(step.source) ? (
+                        <a
+                            href={step.source}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-xs text-blue-600 hover:underline mt-0.5 block truncate"
+                            title={step.source}
+                        >
+                            {t("sourceLabel")}: {step.source}
+                        </a>
+                    ) : (
+                        <p className="text-xs text-stone-500 mt-0.5 truncate" title={step.source}>
+                            {t("sourceLabel")}: {step.source}
+                        </p>
+                    )
+                ) : null}
+                {step?.videoUrl ? (
+                    <a
+                        href={step.videoUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-xs text-blue-600 hover:underline mt-0.5 inline-flex items-center gap-1"
+                    >
+                        {t("videoLinkLabel")}
+                    </a>
+                ) : null}
                 {isFailed && error ? (
                     <p className="text-xs text-red-600 mt-0.5 truncate">{error.message}</p>
                 ) : null}

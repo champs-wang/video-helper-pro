@@ -32,6 +32,9 @@ export type JobStep = {
   } | null;
   attempt: number;
   timeoutS?: number;
+  model?: string | null;
+  videoUrl?: string | null;
+  source?: string | null;
 };
 
 export type Job = {

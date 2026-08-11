@@ -21,6 +21,9 @@ class JobStepDTO(BaseModel):
     timeoutS: float | None = None
     error: dict[str, Any] | None = None
     attempt: int = 0
+    model: str | None = None
+    videoUrl: str | None = None
+    source: str | None = None
 
 
 class JobDTO(BaseModel):

@@ -286,6 +286,9 @@
         "extractKeyframes": "提取关键帧",
         "assembleResult": "生成结果"
       },
+      "modelLabel": "模型",
+      "videoLinkLabel": "查看导入视频",
+      "sourceLabel": "导入来源",
       "retryStep": "重试",
       "rerunStep": "重跑",
       "stopStep": "停止",
