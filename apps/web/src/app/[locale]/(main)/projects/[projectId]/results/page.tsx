@@ -21,6 +21,7 @@ import { fetchQuizSessions } from "@/lib/api/ai";
 import { MessageSquare, Layout, BrainCircuit, ChevronDown, ChevronRight, Captions } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { cancelJob, resumeProjectJob } from "@/lib/api/jobApi";
+import { deleteProject } from "@/lib/api/projectApi";
 import { AnalysisProgressPanel } from "@/components/features/analysis/AnalysisProgressPanel";
 import { AnalysisStepCards } from "@/components/features/analysis/AnalysisStepCards";
 import { useDownloadPhase } from "@/components/features/analysis/useDownloadPhase";
@@ -320,6 +321,13 @@ export default function ResultPage() {
         }
     };
 
+    // Handle project deletion
+    const handleDelete = async () => {
+        await deleteProject(projectId);
+        queryClient.invalidateQueries({ queryKey: queryKeys.projects() });
+        router.replace("/projects");
+    };
+
     // Callback ref for player container - sets up observer when element is attached
     const playerContainerCallbackRef = useCallback((element: HTMLDivElement | null) => {
         // Store ref for other uses
@@ -389,7 +397,7 @@ export default function ResultPage() {
         const videoSrc = videoAsset ? endpoints.assetContent(videoAsset.assetId) : undefined;
 
         return (
-            <ResultLayout>
+            <ResultLayout onDelete={handleDelete}>
 
                 {/* 处理步骤卡片（可单独重新生成） */}
                 {resultJob && (

@@ -230,12 +230,17 @@ def _resolve_ytdlp_runner() -> list[str] | None:
 	# app (e.g. backend.exe), not a Python interpreter. Running
 	#   sys.executable -m yt_dlp
 	# would re-launch the backend server instead of yt-dlp.
+	#
+	# Instead, the frozen app supports a --yt-dlp flag that routes execution
+	# to yt-dlp's CLI using the bundled yt_dlp Python module, avoiding any
+	# external binary dependency.
 	is_frozen = bool(getattr(sys, "frozen", False))
 	if is_frozen:
-		# Prefer standalone executable on PATH (desktop app prepends _internal).
+		# Try standalone binary on PATH first (for bundled or system install).
 		if shutil.which("yt-dlp"):
 			return ["yt-dlp"]
-		return None
+		# Fallback: use the frozen executable itself with --yt-dlp routing.
+		return [sys.executable, "--yt-dlp"]
 
 	# Dev/venv: Prefer the Python module in the current environment: it's
 	# deterministic and avoids PATH picking up a mismatched/old executable.

@@ -111,5 +111,20 @@ def main() -> None:
     )
 
 
+def _run_ytdlp_cli() -> None:
+    """Route to yt-dlp CLI in frozen builds without external binary dependency."""
+    args = [a for a in sys.argv[1:] if a != "--yt-dlp"]
+    sys.argv = ["yt-dlp"] + args
+    try:
+        from yt_dlp import main as ytdlp_main  # type: ignore[import-untyped]
+
+        ytdlp_main()
+    except SystemExit as e:
+        sys.exit(e.code or 0)
+
+
 if __name__ == "__main__":
-    main()
+    if "--yt-dlp" in sys.argv:
+        _run_ytdlp_cli()
+    else:
+        main()

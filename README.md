@@ -25,7 +25,7 @@
 
 **Video Helper Pro** is an AI-powered **Video Learning Assistant** and **Study Tool** designed to significantly improve the efficiency of **video analysis**, knowledge retrieval, and note-taking.
 
-This project adopts a full-stack Monorepo architecture and integrates advanced **LLM analysis pipelines**. Users simply provide a video link (e.g., Bilibili, YouTube, TikTok) or upload a local video, and the system automatically extracts core content, generating structured **Mind Maps** and **Key Summaries**.
+This project adopts a full-stack Monorepo architecture and integrates advanced **LLM analysis pipelines**. Users simply provide a video link (e.g., Douyin, Bilibili, YouTube, Xiaohongshu, Kuaishou and more), or upload a local video, and the system automatically extracts core content, generating structured **Mind Maps** and **Key Summaries**.
 
 The core highlight lies in its outstanding **interactive linkage**: clicking on a mind map node precisely navigates to the corresponding key content module, and clicking on a content module can jump to the corresponding video segment. The built-in AI assistant supports multi-turn Q&A and can generate practice questions based on video knowledge points to form a complete learning loop.
 
