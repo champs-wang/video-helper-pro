@@ -108,6 +108,24 @@ def _env_str(name: str) -> str | None:
 	return raw or None
 
 
+def _ytdlp_child_env() -> dict[str, str]:
+	"""Environment for yt-dlp subprocesses that forces UTF-8 stdout.
+
+	yt-dlp is a Python program; on Windows it writes text output (titles,
+	progress, errors) using the process ANSI code page (e.g. cp936/GBK) when
+	its stdout is a pipe. The parent decodes subprocess output as UTF-8, so a
+	GBK-encoded title would be mangled with U+FFFD replacement characters and
+	the original bytes are lost forever.
+
+	Setting PYTHONUTF8=1 + PYTHONIOENCODING=utf-8 makes yt-dlp emit UTF-8
+	regardless of the system locale, keeping parent-side UTF-8 decoding correct.
+	"""
+	env = os.environ.copy()
+	env["PYTHONUTF8"] = "1"
+	env["PYTHONIOENCODING"] = "utf-8"
+	return env
+
+
 # Maps domain suffixes to platform ids used in data/cookies/platform_cookies/.
 _PLATFORM_DOMAIN_MAP: dict[str, str] = {
 	"douyin.com": "douyin",
@@ -307,6 +325,7 @@ def _run_ytdlp_with_progress(
 		text=True,
 		encoding="utf-8",
 		errors="replace",
+		env=_ytdlp_child_env(),
 		creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
 	)
 	assert proc.stdout is not None
@@ -410,6 +429,7 @@ def download_with_ytdlp(
 				text=True,
 				encoding="utf-8",
 				errors="replace",
+				env=_ytdlp_child_env(),
 				timeout=float(timeout_s),
 				check=False,
 				# Avoid opening a new window on Windows.
@@ -522,6 +542,7 @@ def fetch_video_title(*, url: str, timeout_s: float = 15.0) -> str | None:
 			text=True,
 			encoding="utf-8",
 			errors="replace",
+			env=_ytdlp_child_env(),
 			timeout=float(timeout_s),
 			check=False,
 			creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -581,6 +602,7 @@ def probe_url_support(*, url: str, timeout_s: float = 8.0) -> tuple[bool | None,
 			text=True,
 			encoding="utf-8",
 			errors="replace",
+			env=_ytdlp_child_env(),
 			timeout=float(timeout_s),
 			check=False,
 			creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

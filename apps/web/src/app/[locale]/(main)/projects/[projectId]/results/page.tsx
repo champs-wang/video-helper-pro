@@ -32,7 +32,7 @@ const SUCCESS_NAV_DELAY_MS = 450;
 /** Consecutive poll failures (polling mode) before showing "backend unreachable". */
 const BACKEND_UNREACHABLE_FAILURE_THRESHOLD = 3;
 
-function JobProgress({ jobId, projectId }: { jobId: string; projectId: string }) {
+function JobProgress({ jobId, projectId, onDelete }: { jobId: string; projectId: string; onDelete?: () => Promise<void> }) {
     const searchParams = useSearchParams();
     const queryClient = useQueryClient();
     const router = useRouter();
@@ -161,7 +161,7 @@ function JobProgress({ jobId, projectId }: { jobId: string; projectId: string })
     // error message instead.
     if (isError && !job) {
         return (
-            <ResultLayout>
+            <ResultLayout onDelete={onDelete}>
                 <div className="flex flex-col items-center justify-center min-h-[55vh] max-w-4xl mx-auto px-8 py-10 w-full space-y-8">
                     <div className="w-full max-w-lg rounded-xl border border-amber-200 bg-amber-50 p-6 text-amber-900">
                         <p className="text-base font-semibold">{t("progress.backendUnreachable")}</p>
@@ -172,7 +172,7 @@ function JobProgress({ jobId, projectId }: { jobId: string; projectId: string })
     }
 
     return (
-        <ResultLayout>
+        <ResultLayout onDelete={onDelete}>
             <AnalysisProgressPanel
                 job={job}
                 logs={logs}
@@ -389,7 +389,7 @@ export default function ResultPage() {
     if (result) {
         // 若关联 job 仍在运行（如用户重跑某步骤），切回进度视图
         if (resultJobRunning && resultJob) {
-            return <JobProgress jobId={resultJob.jobId} projectId={projectId} />;
+            return <JobProgress jobId={resultJob.jobId} projectId={projectId} onDelete={handleDelete} />;
         }
 
         // 获取视频资源 URL
@@ -539,7 +539,7 @@ export default function ResultPage() {
     // 2. If we came from ingest with an explicit jobId, show progress immediately
     //    (result is disabled, so we never fetched it)
     if (jobId) {
-        return <JobProgress jobId={jobId} projectId={projectId} />;
+        return <JobProgress jobId={jobId} projectId={projectId} onDelete={handleDelete} />;
     }
 
     // 3. Loading the result (no jobId, result fetch in-flight)
@@ -575,7 +575,7 @@ export default function ResultPage() {
         // Found a job — show progress view (JobProgress handles its own SSE/polling
         // and will invalidate the result query when it detects success)
         if (discoveredJobId) {
-            return <JobProgress jobId={discoveredJobId} projectId={projectId} />;
+            return <JobProgress jobId={discoveredJobId} projectId={projectId} onDelete={handleDelete} />;
         }
 
         // No job found at all — project exists but no analysis has ever been created
