@@ -26,6 +26,7 @@ import { AnalysisProgressPanel } from "@/components/features/analysis/AnalysisPr
 import { AnalysisStepCards } from "@/components/features/analysis/AnalysisStepCards";
 import { useDownloadPhase } from "@/components/features/analysis/useDownloadPhase";
 import { isDuplicateAnalyzedBlocked } from "@/lib/utils/analysisViewMode";
+import type { Job } from "@/lib/contracts/types";
 
 const SUCCESS_NAV_DELAY_MS = 450;
 
@@ -60,8 +61,14 @@ function JobProgress({ jobId, projectId, onDelete }: { jobId: string; projectId:
         if (didNavigateRef.current || successScheduledRef.current) return;
         successScheduledRef.current = true;
         setShowSuccessTransition(true);
+        // 修复闪烁：导航前把最终 job 状态（succeeded）同步写入查询缓存，
+        // 否则结果页挂载时会读到旧的 running 缓存，把视图又切回进度页，反复切换。
+        const latestJob = queryClient.getQueryData(queryKeys.job(jobId)) as Job | undefined;
+        if (latestJob && latestJob.status === "succeeded") {
+            queryClient.setQueryData(queryKeys.job(jobId), latestJob);
+        }
         window.setTimeout(() => navigateToResult(), SUCCESS_NAV_DELAY_MS);
-    }, [navigateToResult]);
+    }, [jobId, navigateToResult, queryClient]);
 
     const { connectionMode } = useJobSse({
         jobId,

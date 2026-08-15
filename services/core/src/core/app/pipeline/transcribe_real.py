@@ -15,6 +15,7 @@ from core.db.models.project import Project
 from core.db.session import get_data_dir
 from core.external.ffmpeg import FfmpegError, extract_audio_wav_16k_mono
 from core.external.ytdlp import YtDlpError, download_with_ytdlp, fetch_video_title
+from core.storage.safe_paths import resolve_under_data_dir
 from core.app.pipeline.asr_router import transcribe_with_router
 from core.asr.runtime import asr_runtime_for_jobs
 from core.external.asr_faster_whisper import AsrError
@@ -89,7 +90,7 @@ def _maybe_set_project_title(*, project: Project) -> None:
 	of time probing.
 	"""
 
-	if isinstance(project.title, str) and project.title.strip():
+	if isinstance(project.title, str) and project.title.strip() and "\ufffd" not in project.title:
 		return
 
 	# Upload: derive from filename.
@@ -278,6 +279,129 @@ def map_transcribe_error(exc: Exception) -> dict:
 	return {"code": ErrorCode.JOB_STAGE_FAILED, "message": msg, "details": {"reason": reason}}
 
 
+def _resolve_downloaded_media(*, project: Project, obsidian_vault_path: str | None = None) -> Path:
+	"""Resolve an already-downloaded media file from ``project.source_path``.
+
+	``source_path`` may be DATA_DIR-relative (default projects) or Obsidian
+	vault videos-relative. Tries DATA_DIR first, then the vault videos dir,
+	then finally a vault rglob fallback (mirrors assets._resolve_vault_file).
+	"""
+	rel = project.source_path
+	if not rel:
+		raise ValueError("media not downloaded: project.source_path is empty")
+
+	# 1) DATA_DIR-relative
+	try:
+		abs_path = resolve_under_data_dir(rel)
+		if abs_path.is_file():
+			return abs_path
+	except Exception:
+		pass
+
+	# 2) Obsidian vault videos dir
+	if obsidian_vault_path and project.title:
+		safe_name = _safe_dir_name(project.title)
+		search_root = Path(obsidian_vault_path) / safe_name / "videos"
+		if search_root.is_dir():
+			direct = search_root / rel
+			if direct.is_file():
+				return direct
+			# rglob fallback: file may live under any job_id subdirectory.
+			for candidate in search_root.rglob(rel):
+				if candidate.is_file():
+					return candidate
+
+	raise ValueError(f"media not resolved from source_path={rel!r}")
+
+
+def download_project_media(
+	*,
+	project: Project,
+	job_id: str,
+	obsidian_vault_path: str | None = None,
+	progress_cb: object | None = None,
+	log_cb: object | None = None,
+) -> tuple[str, Path] | None:
+	"""Download the project's source media for URL projects (ingest stage).
+
+	This is the ingest-stage counterpart of the download that used to live
+	inside ``run_real_transcribe``. It returns ``(rel_path, abs_path)`` of the
+	downloaded media, or None when the project does not require a download
+	(upload source or media already available).
+
+	Raises YtDlpError / ValueError on failure.
+	"""
+	_maybe_set_project_title(project=project)
+	safe_name = _safe_dir_name(project.title) if project.title else project.project_id
+	download_base_dir: str | None = None
+	if obsidian_vault_path:
+		download_base_dir = str(Path(obsidian_vault_path) / safe_name / "videos")
+
+	plan = plan_media_source(project, download_base_dir=download_base_dir)
+	if not plan.requires_download:
+		return None
+
+	def _progress(value: float, msg: str) -> None:
+		if progress_cb and callable(progress_cb):
+			progress_cb(value, msg)
+		if log_cb and callable(log_cb):
+			log_cb(msg)
+
+	# yt-dlp can be slow for long videos or throttled networks.
+	# subprocess timeout defaults to 20 minutes; make it operator-configurable.
+	timeout_s = float(max(1, _env_int("YTDLP_DOWNLOAD_TIMEOUT_S_WORKER", _env_int("YTDLP_DOWNLOAD_TIMEOUT_S", 20 * 60))))
+	# Downloaded video is named with a millisecond-precision timestamp
+	# (rule: YYYYMMDDHHMMSSmmm), identical to the stamp used by
+	# obsidian_exporter._ensure_video_in_vault so every video file in the
+	# project follows the same naming rule.
+	video_stamp = time.strftime("%Y%m%d%H%M%S", time.localtime()) + f"{int(time.time() * 1000) % 1000:03d}"
+	_progress(0.0, f"download=starting timeoutS={int(timeout_s)}")
+	if not plan.download_dir_abs or not plan.source_url:
+		raise ValueError("invalid url source plan")
+
+	def _download_progress_cb(pct: float) -> None:
+		# Map the real yt-dlp percent (0..100) onto 0..1 so the ingest stage
+		# progress bar can render live download progress.
+		try:
+			pct_f = float(pct)
+		except (TypeError, ValueError):
+			return
+		pct_f = max(0.0, min(100.0, pct_f))
+		_progress(pct_f / 100.0, f"download=progress pct={pct_f:.1f}")
+
+	stop_evt = threading.Event()
+	start_ts = time.time()
+
+	def _download_heartbeat() -> None:
+		# Keep UX alive during long yt-dlp runs (which are otherwise a single blocking call).
+		interval_s = 15.0
+		raw = (os.environ.get("YTDLP_DOWNLOAD_HEARTBEAT_S") or "").strip()
+		if raw:
+			try:
+				interval_s = float(max(5.0, float(raw)))
+			except ValueError:
+				interval_s = 15.0
+		while not stop_evt.wait(interval_s):
+			elapsed = int(max(0.0, time.time() - start_ts))
+			_progress(0.0, f"download=running elapsed={elapsed}s")
+
+	th = threading.Thread(target=_download_heartbeat, name="ytdlp-download-heartbeat", daemon=True)
+	th.start()
+	try:
+		with time_pipeline_step(project_id=project.project_id, task_id=job_id, step="ingest.download"):
+			res = download_with_ytdlp(
+				url=plan.source_url,
+				output_dir=plan.download_dir_abs,
+				base_filename=video_stamp,
+				timeout_s=timeout_s,
+				progress_cb=_download_progress_cb,
+			)
+	finally:
+		stop_evt.set()
+	_progress(1.0, f"download=ok media={res.rel_path}")
+	return res.rel_path, res.abs_path
+
+
 def run_real_transcribe(
 	*,
 	project: Project,
@@ -287,6 +411,7 @@ def run_real_transcribe(
 	log_cb: object | None = None,
 	session: object | None = None,
 	obsidian_vault_path: str | None = None,
+	download: bool = True,
 ) -> TranscribeArtifacts:
 	"""Real transcribe closed-loop: (optional) yt-dlp → ffmpeg → faster-whisper → transcript file.
 
@@ -316,66 +441,51 @@ def run_real_transcribe(
 	updated_source_path: str | None = None
 	media_abs: Path | None = plan.media_abs_path
 
-	if plan.requires_download:
-		# yt-dlp can be slow for long videos or throttled networks.
-		# subprocess timeout defaults to 20 minutes; make it operator-configurable.
-		timeout_s = float(max(1, _env_int("YTDLP_DOWNLOAD_TIMEOUT_S_WORKER", _env_int("YTDLP_DOWNLOAD_TIMEOUT_S", 20 * 60))))
-		# Downloaded video is named with a millisecond-precision timestamp
-		# (rule: YYYYMMDDHHMMSSmmm), identical to the stamp used by
-		# obsidian_exporter._ensure_video_in_vault so every video file in the
-		# project follows the same naming rule.
-		video_stamp = time.strftime("%Y%m%d%H%M%S", time.localtime()) + f"{int(time.time() * 1000) % 1000:03d}"
-		_progress(0.10, f"download=starting timeoutS={int(timeout_s)}")
-		if not plan.download_dir_abs or not plan.source_url:
-			raise ValueError("invalid url source plan")
-
-		def _download_progress_cb(pct: float) -> None:
-			# Map the real yt-dlp percent (0..100) onto the download sub-range
-			# [0.10, 0.20] of the overall transcribe stage progress so the UI can
-			# render a live download progress bar via the existing progress field.
-			try:
-				pct_f = float(pct)
-			except (TypeError, ValueError):
-				return
-			pct_f = max(0.0, min(100.0, pct_f))
-			value = 0.10 + 0.10 * (pct_f / 100.0)
-			_progress(value, f"download=progress pct={pct_f:.1f}")
-
-		stop_evt = threading.Event()
-		start_ts = time.time()
-
-		def _download_heartbeat() -> None:
-			# Keep UX alive during long yt-dlp runs (which are otherwise a single blocking call).
-			interval_s = 15.0
-			raw = (os.environ.get("YTDLP_DOWNLOAD_HEARTBEAT_S") or "").strip()
-			if raw:
-				try:
-					interval_s = float(max(5.0, float(raw)))
-				except ValueError:
-					interval_s = 15.0
-			while not stop_evt.wait(interval_s):
-				elapsed = int(max(0.0, time.time() - start_ts))
-				_progress(0.10, f"download=running elapsed={elapsed}s")
-
-		th = threading.Thread(target=_download_heartbeat, name="ytdlp-download-heartbeat", daemon=True)
-		th.start()
+	def _download_cb(value: float, msg: str) -> None:
+		# download_project_media reports 0..1; map onto the download
+		# sub-range [0.10, 0.20] of the transcribe stage progress.
 		try:
-			with time_pipeline_step(project_id=project.project_id, task_id=job_id, step="transcribe.download"):
-				import logging
-				_log = logging.getLogger(__name__)
-				_log.warning("DEBUG download_dir_abs=%s base_filename=%s job_id=%s", plan.download_dir_abs, video_stamp, job_id)
-				res = download_with_ytdlp(
-					url=plan.source_url,
-					output_dir=plan.download_dir_abs,
-					base_filename=video_stamp,
-					timeout_s=timeout_s,
-					progress_cb=_download_progress_cb,
-				)
-		finally:
-			stop_evt.set()
-		updated_source_path = res.rel_path
-		media_abs = res.abs_path
-		_progress(0.20, f"download=ok media={res.rel_path}")
+			value_f = float(value)
+		except (TypeError, ValueError):
+			return
+		value_f = max(0.0, min(1.0, value_f))
+		_progress(0.10 + 0.10 * value_f, msg)
+
+	if plan.requires_download and download:
+		dl = download_project_media(
+			project=project,
+			job_id=job_id,
+			obsidian_vault_path=obsidian_vault_path,
+			progress_cb=_download_cb,
+			log_cb=log_cb if callable(log_cb) else None,
+		)
+		if dl is None:
+			raise ValueError("download_project_media returned None for a download-required project")
+		updated_source_path, media_abs = dl
+		_progress(0.20, f"download=ok media={updated_source_path}")
+	elif plan.requires_download and not download:
+		# Ingest stage has already downloaded the media; reuse project.source_path.
+		try:
+			media_abs = _resolve_downloaded_media(project=project, obsidian_vault_path=obsidian_vault_path)
+		except Exception:
+			# Ingest media missing (e.g. app restarted before ingest persisted the
+			# path, or recovery found nothing). Fall back to downloading here so
+			# the job can still proceed.
+			_progress(0.10, "download=fallback (ingest media missing)")
+			dl = download_project_media(
+				project=project,
+				job_id=job_id,
+				obsidian_vault_path=obsidian_vault_path,
+				progress_cb=_download_cb,
+				log_cb=log_cb if callable(log_cb) else None,
+			)
+			if dl is None:
+				raise ValueError("download_project_media returned None for a download-required project")
+			updated_source_path, media_abs = dl
+			_progress(0.20, f"download=ok media={updated_source_path}")
+		else:
+			updated_source_path = project.source_path
+			_progress(0.20, "download=skip (reuse ingest media)")
 	else:
 		_progress(0.20, "download=skip")
 

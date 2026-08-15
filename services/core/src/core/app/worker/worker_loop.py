@@ -31,7 +31,7 @@ from core.app.pipeline.keyframe_verify import (
     verify_keyframes_after_retry,
     verify_keyframes_initial,
 )
-from core.app.pipeline.transcribe_real import map_transcribe_error, run_real_transcribe
+from core.app.pipeline.transcribe_real import download_project_media, map_transcribe_error, run_real_transcribe
 from core.asr.runtime import asr_runtime_for_jobs
 from core.contracts.error_codes import ErrorCode
 from core.contracts.stages import DEFAULT_STEP_TIMEOUTS_S, PUBLIC_STAGES_ORDER
@@ -253,6 +253,17 @@ def _recover_artifacts(*, session: Session, job: Job, project: Project) -> None:
     if getattr(job, "stage", None) == "ingest":
         return
 
+    # Single-step rerun (jobs.py rerun_job_step): when the transcribe step has
+    # been reset to pending, its transcript/audio are being regenerated on
+    # purpose.  Do NOT resurrect the stale disk artifacts, otherwise the
+    # worker would see job.transcript as non-None and skip the transcribe
+    # stage, so the transcript MD would never be rewritten.
+    transcribe_reset = False
+    if isinstance(getattr(job, "steps", None), dict):
+        _rec = job.steps.get("transcribe")
+        if isinstance(_rec, dict) and _rec.get("status") == "pending":
+            transcribe_reset = True
+
     # Recover downloaded media path for URL projects when project.source_path is missing.
     if (not isinstance(getattr(project, "source_path", None), str)) or not project.source_path:
         try:
@@ -277,42 +288,45 @@ def _recover_artifacts(*, session: Session, job: Job, project: Project) -> None:
             pass
 
     # Recover audio_ref/transcript from artifacts if DB fields are missing.
-    try:
-        artifacts_dir = (data_dir / project.project_id / "artifacts" / job.job_id).resolve()
-        if artifacts_dir.is_relative_to(data_dir) and artifacts_dir.exists() and artifacts_dir.is_dir():
-            # audio.wav
-            if (not isinstance(getattr(job, "audio_ref", None), str)) or not job.audio_ref:
-                audio_abs = (artifacts_dir / "audio.wav").resolve()
-                if audio_abs.is_relative_to(data_dir) and audio_abs.exists() and audio_abs.is_file() and audio_abs.stat().st_size > 0:
-                    job.audio_ref = audio_abs.relative_to(data_dir).as_posix()
+    # Skip entirely when the transcribe step is being rerun: its artifacts
+    # will be regenerated from scratch.
+    if not transcribe_reset:
+        try:
+            artifacts_dir = (data_dir / project.project_id / "artifacts" / job.job_id).resolve()
+            if artifacts_dir.is_relative_to(data_dir) and artifacts_dir.exists() and artifacts_dir.is_dir():
+                # audio.wav
+                if (not isinstance(getattr(job, "audio_ref", None), str)) or not job.audio_ref:
+                    audio_abs = (artifacts_dir / "audio.wav").resolve()
+                    if audio_abs.is_relative_to(data_dir) and audio_abs.exists() and audio_abs.is_file() and audio_abs.stat().st_size > 0:
+                        job.audio_ref = audio_abs.relative_to(data_dir).as_posix()
 
-            # transcript.json
-            if job.transcript is None:
-                tr_abs = (artifacts_dir / "transcript.json").resolve()
-                if tr_abs.is_relative_to(data_dir) and tr_abs.exists() and tr_abs.is_file() and tr_abs.stat().st_size > 0:
-                    raw = tr_abs.read_bytes()
-                    obj = json.loads(raw.decode("utf-8"))
-                    if isinstance(obj, dict):
-                        job.transcript = obj
-                        job.transcript_ref = tr_abs.relative_to(data_dir).as_posix()
+                # transcript.json
+                if job.transcript is None:
+                    tr_abs = (artifacts_dir / "transcript.json").resolve()
+                    if tr_abs.is_relative_to(data_dir) and tr_abs.exists() and tr_abs.is_file() and tr_abs.stat().st_size > 0:
+                        raw = tr_abs.read_bytes()
+                        obj = json.loads(raw.decode("utf-8"))
+                        if isinstance(obj, dict):
+                            job.transcript = obj
+                            job.transcript_ref = tr_abs.relative_to(data_dir).as_posix()
 
-                        meta = job.transcript_meta if isinstance(job.transcript_meta, dict) else {}
-                        # Preserve existing meta where possible.
-                        meta = dict(meta)
-                        if "sha256" not in meta:
-                            meta["sha256"] = _sha256_bytes(raw)
-                        if "provider" not in meta:
-                            meta["provider"] = obj.get("provider") or "unknown"
-                        if "language" not in meta and obj.get("language"):
-                            meta["language"] = obj.get("language")
-                        if "audioRef" not in meta and isinstance(job.audio_ref, str) and job.audio_ref:
-                            meta["audioRef"] = job.audio_ref
-                        job.transcript_meta = meta
+                            meta = job.transcript_meta if isinstance(job.transcript_meta, dict) else {}
+                            # Preserve existing meta where possible.
+                            meta = dict(meta)
+                            if "sha256" not in meta:
+                                meta["sha256"] = _sha256_bytes(raw)
+                            if "provider" not in meta:
+                                meta["provider"] = obj.get("provider") or "unknown"
+                            if "language" not in meta and obj.get("language"):
+                                meta["language"] = obj.get("language")
+                            if "audioRef" not in meta and isinstance(job.audio_ref, str) and job.audio_ref:
+                                meta["audioRef"] = job.audio_ref
+                            job.transcript_meta = meta
 
-                        session.add(job)
-                        session.commit()
-    except Exception:
-        pass
+                            session.add(job)
+                            session.commit()
+        except Exception:
+            pass
 
 
 def _now_ms() -> int:
@@ -863,15 +877,11 @@ class PipelineJobProcessor:
 
             try:
                 # ---- Ingest (import/download source video) ----
-                # The public ingest step was never driven to a terminal state:
-                # the actual download happens inside run_real_transcribe
-                # (transcribe stage). Advance it here:
-                # - If the source video is already available (upload path set at
-                #   creation, URL download persisted, or artifacts recovered on
-                #   resume), mark ingest succeeded immediately.
-                # - Otherwise mark it running so the UI shows "importing"; the
-                #   transcribe-completion path below flips it to succeeded once
-                #   the video is guaranteed to be on disk.
+                # The public ingest step downloads the source video itself
+                # (download_project_media) for URL projects, or marks ingest
+                # succeeded immediately when the source video is already
+                # available (upload path set at creation, URL download
+                # persisted, or artifacts recovered on resume).
                 if _step_should_run(job, "ingest"):
                     if _source_video_ready(project):
                         video_asset_id = _ensure_source_video_asset(session=session, project=project)
@@ -902,7 +912,93 @@ class PipelineJobProcessor:
                             project_id=job.project_id,
                             stage="ingest",
                             level="info",
-                            message="ingest started (waiting for source video)",
+                            message="ingest started (downloading source video)",
+                        )
+
+                        obsidian_vault_path = get_app_setting(session, "obsidian_vault_path")
+
+                        def _ingest_progress_cb(value: float, msg: str) -> None:
+                            try:
+                                value_f = float(value)
+                            except (TypeError, ValueError):
+                                return
+                            value_f = max(0.0, min(1.0, value_f))
+                            job.progress = max(job.progress or 0.0, value_f)
+                            job.updated_at_ms = _now_ms()
+                            session.add(job)
+                            session.commit()
+                            GLOBAL_JOB_EVENT_BUS.emit_progress(
+                                job_id=job.job_id,
+                                project_id=job.project_id,
+                                stage="ingest",
+                                progress=job.progress,
+                                message=msg,
+                            )
+
+                        def _ingest_log_cb(msg: str) -> None:
+                            _log(
+                                job_id=job.job_id,
+                                project_id=job.project_id,
+                                stage="ingest",
+                                level="info",
+                                message=msg,
+                            )
+
+                        try:
+                            dl = download_project_media(
+                                project=project,
+                                job_id=job.job_id,
+                                obsidian_vault_path=obsidian_vault_path,
+                                progress_cb=_ingest_progress_cb,
+                                log_cb=_ingest_log_cb,
+                            )
+                        except Exception as exc:
+                            error = map_transcribe_error(exc)
+                            _step_fail(session=session, job=job, stage="ingest", error=error)
+                            mark_job_failed(session, job_id=job.job_id, now_ms=_now_ms(), error=error)
+                            session.commit()
+                            GLOBAL_JOB_EVENT_BUS.emit_state(
+                                job_id=job.job_id,
+                                project_id=job.project_id,
+                                stage="ingest",
+                                message="status=failed",
+                            )
+                            _log(
+                                job_id=job.job_id,
+                                project_id=job.project_id,
+                                stage="ingest",
+                                level="error",
+                                message=(
+                                    f"job failed code={error.get('code')} message={error.get('message')} "
+                                    f"details={_compact_json(error.get('details'))}"
+                                ),
+                            )
+                            return
+                        if dl is not None:
+                            rel_path, abs_path = dl
+                            project.source_path = rel_path
+                            project.updated_at_ms = _now_ms()
+                            session.add(project)
+                            session.commit()
+
+                        _step_check_timeout(session=session, job=job, stage="ingest")
+                        _step_check_stop(session=session, job=job, stage="ingest")
+
+                        video_asset_id = _ensure_source_video_asset(session=session, project=project)
+                        ingest_video_url = f"/api/v1/assets/{video_asset_id}/content" if video_asset_id else None
+                        _step_succeed(
+                            session=session,
+                            job=job,
+                            stage="ingest",
+                            video_url=ingest_video_url,
+                            source=_ingest_source_label(project),
+                        )
+                        _log(
+                            job_id=job.job_id,
+                            project_id=job.project_id,
+                            stage="ingest",
+                            level="info",
+                            message="ingest succeeded (source video downloaded)",
                         )
 
                 # ---- Transcribe ----
@@ -973,6 +1069,7 @@ class PipelineJobProcessor:
                             log_cb=_log_cb,
                             session=session,
                             obsidian_vault_path=obsidian_vault_path,
+                            download=False,
                         )
 
                     _step_check_timeout(session=session, job=job, stage="transcribe")

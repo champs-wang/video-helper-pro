@@ -775,6 +775,12 @@ function initAutoUpdater(): void {
 
     autoUpdater.on('error', (err) => {
         safeLog('updater', `Update error: ${err.message}`, true);
+        // 检查阶段（checking/idle）的错误多为网络不通或发布资产缺失（如 latest.yml 404），
+        // 属非致命场景，仅记录日志，不打扰用户；下载/安装阶段的错误才需要提示。
+        if (updateState.status === 'checking' || updateState.status === 'idle') {
+            updateState = { status: 'idle', version: updateState.version };
+            return;
+        }
         updateState = { status: 'error', version: updateState.version, error: err.message };
         mainWindow?.webContents.send('update-error', err.message);
     });

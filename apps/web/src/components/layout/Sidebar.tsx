@@ -58,9 +58,16 @@ export function Sidebar() {
                         <LayoutDashboard className="w-5 h-5 xl:w-6 xl:h-6" />
                     </div>
                     {!isCollapsed && (
-                        <span className="font-bold text-lg xl:text-2xl tracking-tight text-stone-900 whitespace-nowrap opacity-100 transition-opacity duration-300">
-                            {tSidebar("brand")}
-                        </span>
+                        <div className="flex flex-col items-start leading-tight">
+                            <span className="font-bold text-lg xl:text-2xl tracking-tight text-stone-900 whitespace-nowrap opacity-100 transition-opacity duration-300">
+                                {tSidebar("brand")}
+                            </span>
+                            {process.env.NEXT_PUBLIC_APP_VERSION ? (
+                                <span className="text-xs xl:text-sm font-medium text-stone-400">
+                                    v{process.env.NEXT_PUBLIC_APP_VERSION}
+                                </span>
+                            ) : null}
+                        </div>
                     )}
                 </Link>
             </div>

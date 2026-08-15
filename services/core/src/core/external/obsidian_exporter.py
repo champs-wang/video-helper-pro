@@ -230,17 +230,18 @@ def _timestamp_cell(
 ) -> str:
     """Render a timestamp; Obsidian media link when a video target exists.
 
-    Obsidian media timestamp syntax: ![[视频.mp4#t=秒数]] (embed form, so
-    native click-to-seek works without Media Extended). When target is None
-    (video missing / not configured) the timestamp degrades to the original
-    plain-text form.
+    Obsidian media timestamp syntax: [[视频.mp4#t=秒数|时间]] (plain wikilink,
+    so reading view shows only the timestamp text; clicking opens the video
+    at that position). When target is None (video missing / not configured)
+    the timestamp degrades to the original plain-text form.
     """
     start_s = int(max(0, start_ms or 0) / 1000)
     display = _format_timestamp(start_ms)
     if end_ms:
         display = f"{_format_timestamp(start_ms)} - {_format_timestamp(end_ms)}"
     if target:
-        return f"![[{target}#t={start_s}|{display}]]"
+        # 普通 wikilink（非嵌入）：阅读视图中只显示时间戳文本，点击后才打开/播放视频。
+        return f"[[{target}#t={start_s}|{display}]]"
     return f"`{display}`"
 
 
@@ -474,13 +475,36 @@ def write_stage_artifacts(
     created: list[str] = []
 
     if stage == "transcribe":
+        # Resolve the local source video so the incremental transcript gets
+        # the same clickable Obsidian media links as the final auto-export.
+        # A result may not exist yet (single-step rerun), so fall back to
+        # project.source_path; _resolve_local_video handles both.
+        result = None
+        latest_result_id = getattr(project, "latest_result_id", None)
+        if latest_result_id:
+            try:
+                result = get_result_by_id(session, latest_result_id)
+            except Exception:
+                result = None
+        video_abs = _resolve_local_video(
+            session,
+            result=result,
+            project=project,
+            job=job,
+            safe_name=sane,
+        )
+        video_abs = _ensure_video_in_vault(video_abs, vault_dir, sane)
+        video_target = _obsidian_video_target(video_abs, vault_dir)
+        if video_abs is not None and video_target is None:
+            video_target = _obsidian_video_target(video_abs, None)
+
         transcript_file = project_dir / f"{sane}-transcript.md"
         transcript_file.write_text(
             _build_transcript_markdown(
                 job=job,
                 title=title,
                 source_url=source_url,
-                video_target=None,
+                video_target=video_target,
             ),
             encoding="utf-8",
         )
@@ -935,7 +959,7 @@ def _build_mindmap_canvas(mindmap, content_blocks=None, video_target=None) -> st
         if video_target and ts is not None:
             text = (
                 f"{text}\n"
-                f"![[{video_target}#t={int(max(0, ts) / 1000)}|⏱ {_format_timestamp(ts)}]]"
+                f"[[{video_target}#t={int(max(0, ts) / 1000)}|⏱ {_format_timestamp(ts)}]]"
             )
         node_text[nd["id"]] = text
         node_size[nd["id"]] = _estimate_canvas_node_size(text)

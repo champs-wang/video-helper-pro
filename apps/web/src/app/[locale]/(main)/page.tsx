@@ -33,6 +33,13 @@ export default function Home() {
                         {t('title')}
                     </h1>
 
+                    {/* Version */}
+                    {process.env.NEXT_PUBLIC_APP_VERSION ? (
+                        <div className="-mt-4 text-sm xl:text-base font-medium tracking-wide text-stone-400">
+                            v{process.env.NEXT_PUBLIC_APP_VERSION}
+                        </div>
+                    ) : null}
+
                     {/* Description */}
                     <p className="max-w-2xl xl:max-w-3xl text-lg xl:text-xl leading-relaxed text-stone-500">
                         {t('description')}

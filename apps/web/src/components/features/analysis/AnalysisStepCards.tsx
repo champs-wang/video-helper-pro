@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import type { Job, JobStep, PublicStage } from "@/lib/contracts/types";
@@ -39,6 +40,7 @@ type StepCardProps = {
 
 function StepCard({ step, stage, jobRunning, canRerun, jobId }: StepCardProps) {
     const t = useTranslations("Results.progress");
+    const router = useRouter();
     const label = t(STEP_LABEL_KEYS[stage]);
     const rerunMutation = useRerunJobStepMutation(jobId);
     const stopMutation = useStopJobStepMutation(jobId);
@@ -183,7 +185,16 @@ function StepCard({ step, stage, jobRunning, canRerun, jobId }: StepCardProps) {
             {canRerun && !isRunning ? (
                 <button
                     type="button"
-                    onClick={() => rerunMutation.mutate(stage)}
+                    onClick={() =>
+                        rerunMutation.mutate(stage, {
+                            onSuccess: () => {
+                                // 重跑开始后立即切换到带 jobId 的进度视图：
+                                // URL 语义与状态机保持一致，避免结果页隐式切换造成界面闪烁。
+                                const pathname = window.location.pathname;
+                                router.replace(`${pathname}?jobId=${jobId}`, { scroll: false });
+                            },
+                        })
+                    }
                     disabled={rerunMutation.isPending}
                     className={`flex-shrink-0 text-xs font-medium px-3 py-1 rounded-lg transition-colors disabled:opacity-50 ${
                         isFailed
