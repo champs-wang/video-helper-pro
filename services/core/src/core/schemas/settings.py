@@ -204,6 +204,9 @@ class AsrActiveDTO(BaseModel):
 	modelId: str | None = None
 	localModelSize: str = "base"
 	localDevice: str = "auto"
+	segmentMode: str = "auto"
+	segmentSeconds: int = 0
+	pauseSeconds: int = 0
 	fallbackToLocal: bool = True
 	hasKey: bool = False
 	updatedAtMs: int | None = None
@@ -212,8 +215,27 @@ class AsrActiveDTO(BaseModel):
 class PutAsrActiveRequestDTO(BaseModel):
 	cloudEnabled: bool = True
 	providerId: str
-	modelId: str
+	modelId: str | None = None
+	localModelSize: str | None = None
+	localDevice: str | None = None
+	segmentMode: str | None = None
+	segmentSeconds: int | None = None
+	pauseSeconds: int | None = None
 	fallbackToLocal: bool = True
+
+
+class LocalAsrModelDTO(BaseModel):
+	modelSize: str
+	displayName: str
+	sizeHint: str = ""
+	speedHint: str = ""
+	accuracyHint: str = ""
+
+
+class LocalAsrCatalogDTO(BaseModel):
+	models: list[LocalAsrModelDTO]
+	installed: list[str] = []
+	updatedAtMs: int
 
 
 class AsrActiveTestDTO(BaseModel):

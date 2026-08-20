@@ -301,6 +301,23 @@ def _ensure_sqlite_schema_compat() -> None:
 		if "category_id" not in proj_cols:
 			conn.execute(text("ALTER TABLE projects ADD COLUMN category_id TEXT"))
 
+		# asr_active local transcription settings were added after the initial bootstrap.
+		try:
+			asr_cols = [row[1] for row in conn.execute(text("PRAGMA table_info(asr_active)"))]
+		except Exception:
+			return
+
+		if "local_model_size" not in asr_cols:
+			conn.execute(text("ALTER TABLE asr_active ADD COLUMN local_model_size TEXT NOT NULL DEFAULT 'base'"))
+		if "local_device" not in asr_cols:
+			conn.execute(text("ALTER TABLE asr_active ADD COLUMN local_device TEXT NOT NULL DEFAULT 'auto'"))
+		if "segment_mode" not in asr_cols:
+			conn.execute(text("ALTER TABLE asr_active ADD COLUMN segment_mode TEXT NOT NULL DEFAULT 'auto'"))
+		if "segment_seconds" not in asr_cols:
+			conn.execute(text("ALTER TABLE asr_active ADD COLUMN segment_seconds INTEGER NOT NULL DEFAULT 0"))
+		if "pause_seconds" not in asr_cols:
+			conn.execute(text("ALTER TABLE asr_active ADD COLUMN pause_seconds INTEGER NOT NULL DEFAULT 0"))
+
 		now_ms = int(__import__("time").time() * 1000)
 		existing_default = conn.execute(
 			text("SELECT category_id FROM project_categories WHERE category_id = :id"),

@@ -42,6 +42,9 @@ export type AsrActiveSettingsResponse = {
     modelId: string | null;
     localModelSize: string;
     localDevice: string;
+    segmentMode: 'auto' | 'fixed' | 'pause';
+    segmentSeconds: number;
+    pauseSeconds: number;
     fallbackToLocal: boolean;
     hasKey: boolean;
     updatedAtMs: number | null;
@@ -51,7 +54,26 @@ export type UpdateAsrActiveRequest = {
     cloudEnabled: boolean;
     providerId: string;
     modelId: string;
+    localModelSize?: string;
+    localDevice?: string;
+    segmentMode?: 'auto' | 'fixed' | 'pause';
+    segmentSeconds?: number;
+    pauseSeconds?: number;
     fallbackToLocal?: boolean;
+};
+
+export type LocalAsrModel = {
+    modelSize: string;
+    displayName: string;
+    sizeHint: string;
+    speedHint: string;
+    accuracyHint: string;
+};
+
+export type LocalAsrCatalogResponse = {
+    models: LocalAsrModel[];
+    installed: string[];
+    updatedAtMs: number;
 };
 
 export type AsrSecretRequest = {

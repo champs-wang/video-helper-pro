@@ -122,7 +122,39 @@
       "saveActive": "Save ASR settings",
       "saved": "ASR settings saved",
       "testSuccess": "ASR test OK, latency {latency}ms",
-      "testFailedDetail": "ASR test failed: {detail}"
+      "testFailedDetail": "ASR test failed: {detail}",
+      "localTitle": "Local transcription (faster-whisper)",
+      "localDesc": "Choose the local model and timestamp segmentation. Larger models are more accurate but slower and take more disk space.",
+      "localModelLabel": "Local model",
+      "speedLabel": "speed",
+      "accuracyLabel": "accuracy",
+      "installedLabel": "installed",
+      "modelNotInstalled": "Model not downloaded",
+      "downloadModel": "Download model",
+      "modelDownloaded": "Model {model} downloaded",
+      "deleteModel": "Delete model",
+      "deleting": "Deleting…",
+      "modelDeleted": "Model {model} deleted",
+      "segmentModeLabel": "Timestamp segmentation",
+      "segmentMode": {
+        "auto": {
+          "title": "Automatic (default)",
+          "desc": "Keep faster-whisper native segments by natural sentence boundaries."
+        },
+        "fixed": {
+          "title": "Fixed duration",
+          "desc": "Merge into fixed-length blocks. Good for uniform timestamps."
+        },
+        "pause": {
+          "title": "Split on pauses",
+          "desc": "Start a new segment when silence exceeds the threshold."
+        }
+      },
+      "fixedSecondsLabel": "Segment length (s)",
+      "pauseSecondsLabel": "Pause threshold (s)",
+      "secondsUnit": "s",
+      "downloading": "Downloading…",
+      "saveLocalActive": "Save local settings"
     }
   },
   "Projects": {
@@ -289,6 +321,7 @@
         "assembleResult": "Finalize"
       },
       "modelLabel": "Model",
+      "transcribeModelLabel": "Transcribe model",
       "videoLinkLabel": "View source video",
       "sourceLabel": "Source",
       "retryStep": "Retry",
@@ -297,6 +330,7 @@
       "stoppingStep": "Stopping...",
       "stepNotStoppable": "Step cannot be stopped in its current state. Refresh and try again.",
       "stepTimeoutHint": "Step timeout: {timeoutS}s",
+      "stepDurationHint": "Duration of this step",
       "attempt": "Attempt {n}",
       "alreadyAnalyzedStatus": "Existing result found",
       "alreadyAnalyzedTitle": "This video has already been analyzed",

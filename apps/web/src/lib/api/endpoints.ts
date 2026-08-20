@@ -64,6 +64,9 @@ export const endpoints = {
     asrProviderModel: (providerId: string, modelId: string) =>
         `${API_V1}/settings/asr/providers/${providerId}/models/${encodeURIComponent(modelId)}`,
     asrPrefetch: () => `${API_V1}/settings/asr/prefetch`,
+    asrLocalCatalog: () => `${API_V1}/settings/asr/local-catalog`,
+    asrLocalModel: (modelSize: string) =>
+        `${API_V1}/settings/asr/local-models/${encodeURIComponent(modelSize)}`,
     // AI Features
     chat: () => `${API_V1}/chat/completions`,
     chatSessions: (projectId: string) => `${API_V1}/chat/sessions?projectId=${projectId}`,

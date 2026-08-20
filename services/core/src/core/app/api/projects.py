@@ -55,11 +55,16 @@ def _safe_dir_name(name: str) -> str:
 
 
 def _get_latest_job_id(session: Session, project_id: str) -> str | None:
-    """Return the job_id of the most-recently updated job for a project."""
+    """Return the job_id of the most-recently updated non-blocked job for a project.
+
+    Blocked jobs are placeholder rows created by the duplicate guard
+    ("Project already analyzed"); they carry no steps and must not shadow the
+    real analysis job shown on the results page.
+    """
     row = (
         session.execute(
             select(Job.job_id)
-            .where(Job.project_id == project_id)
+            .where(Job.project_id == project_id, Job.status != "blocked")
             .order_by(Job.updated_at_ms.desc())
             .limit(1)
         )
@@ -130,7 +135,7 @@ def list_projects(
     if project_ids:
         rows = session.execute(
             select(Job.project_id, Job.job_id)
-            .where(Job.project_id.in_(project_ids))
+            .where(Job.project_id.in_(project_ids), Job.status != "blocked")
             .order_by(Job.updated_at_ms.desc())
         ).all()
         for pid, jid in rows:

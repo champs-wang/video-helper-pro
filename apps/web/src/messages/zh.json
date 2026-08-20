@@ -85,7 +85,7 @@
     "editCustomProviderTitle": "编辑自定义提供商",
     "editProvider": "编辑提供商",
     "customBadge": "自定义",
-    "loading": "加载中...",
+    "loading": "加载中…",
     "loadFailed": "加载设置失败",
     "noProviderConfigured": "暂未配置模型提供方，请从下方列表中选择",
     "platformCookiesTitle": "平台 Cookie 管理",
@@ -101,7 +101,6 @@
     "platformCookiesExtractSuccess": "{platform} Cookie 提取成功",
     "platformCookiesExtractFail": "{platform} Cookie 提取失败，请确认浏览器已运行调试端口或已关闭",
     "platformCookiesLoadError": "加载平台 Cookie 状态失败",
-    "loading": "加载中…",
     "infoNote": "**注意：** API Key 仅用于配置，永不回显。修改后将立即生效。自定义提供商和模型支持任意兼容 OpenAI API 格式的服务。",
     "configureApiKeyFirst": "请先保存 API Key，然后才能加载或选择模型。",
     "loadingRemoteModels": "正在从服务商获取模型列表…",
@@ -123,7 +122,39 @@
       "saveActive": "保存 ASR 配置",
       "saved": "ASR 配置已保存",
       "testSuccess": "ASR 测试成功，延迟 {latency}ms",
-      "testFailedDetail": "ASR 测试失败：{detail}"
+      "testFailedDetail": "ASR 测试失败：{detail}",
+      "localTitle": "本地转写 (faster-whisper)",
+      "localDesc": "选择本地转写模型与时间戳分段方式。模型越大准确率越高，但速度更慢、占用更多磁盘。",
+      "localModelLabel": "本地模型",
+      "speedLabel": "速度",
+      "accuracyLabel": "准确率",
+      "installedLabel": "已安装",
+      "modelNotInstalled": "模型尚未下载",
+      "downloadModel": "下载模型",
+      "modelDownloaded": "模型 {model} 下载完成",
+      "deleteModel": "删除模型",
+      "deleting": "删除中…",
+      "modelDeleted": "模型 {model} 已删除",
+      "segmentModeLabel": "时间戳分段方式",
+      "segmentMode": {
+        "auto": {
+          "title": "自动（默认）",
+          "desc": "保留 faster-whisper 原始分段，按语句自然切分。"
+        },
+        "fixed": {
+          "title": "固定时长",
+          "desc": "按固定秒数合并为一段，适合需要规整时间戳的场景。"
+        },
+        "pause": {
+          "title": "按停顿切分",
+          "desc": "停顿超过设定秒数时另起一段，适合保留语气节奏。"
+        }
+      },
+      "fixedSecondsLabel": "每段时长（秒）",
+      "pauseSecondsLabel": "停顿阈值（秒）",
+      "secondsUnit": "秒",
+      "downloading": "下载中…",
+      "saveLocalActive": "保存本地设置"
     }
   },
   "Projects": {
@@ -290,6 +321,7 @@
         "assembleResult": "生成结果"
       },
       "modelLabel": "模型",
+      "transcribeModelLabel": "转录模型",
       "videoLinkLabel": "查看导入视频",
       "sourceLabel": "导入来源",
       "retryStep": "重试",
@@ -298,6 +330,7 @@
       "stoppingStep": "停止中...",
       "stepNotStoppable": "当前状态不可停止，请刷新后重试",
       "stepTimeoutHint": "步骤超时限制 {timeoutS} 秒",
+      "stepDurationHint": "该步骤完成耗时",
       "attempt": "第{n}次",
       "alreadyAnalyzedStatus": "已存在分析结果",
       "alreadyAnalyzedTitle": "该视频已分析过",

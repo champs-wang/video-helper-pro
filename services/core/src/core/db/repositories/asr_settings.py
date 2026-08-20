@@ -57,6 +57,9 @@ def get_asr_active(session: Session) -> dict | None:
 		"modelId": str(obj.model_id),
 		"localModelSize": str(obj.local_model_size),
 		"localDevice": str(obj.local_device),
+		"segmentMode": str(obj.segment_mode),
+		"segmentSeconds": int(obj.segment_seconds),
+		"pauseSeconds": int(obj.pause_seconds),
 		"fallbackToLocal": bool(obj.fallback_to_local),
 		"updatedAtMs": int(obj.updated_at_ms),
 	}
@@ -70,6 +73,9 @@ def set_asr_active(
 	model_id: str,
 	local_model_size: str,
 	local_device: str,
+	segment_mode: str = "auto",
+	segment_seconds: int = 0,
+	pause_seconds: int = 0,
 	fallback_to_local: bool,
 	now_ms: int,
 ) -> None:
@@ -82,6 +88,9 @@ def set_asr_active(
 			model_id=str(model_id),
 			local_model_size=str(local_model_size),
 			local_device=str(local_device),
+			segment_mode=str(segment_mode),
+			segment_seconds=int(segment_seconds),
+			pause_seconds=int(pause_seconds),
 			fallback_to_local=bool(fallback_to_local),
 			updated_at_ms=int(now_ms),
 		)
@@ -92,6 +101,9 @@ def set_asr_active(
 	obj.model_id = str(model_id)
 	obj.local_model_size = str(local_model_size)
 	obj.local_device = str(local_device)
+	obj.segment_mode = str(segment_mode)
+	obj.segment_seconds = int(segment_seconds)
+	obj.pause_seconds = int(pause_seconds)
 	obj.fallback_to_local = bool(fallback_to_local)
 	obj.updated_at_ms = int(now_ms)
 	session.add(obj)

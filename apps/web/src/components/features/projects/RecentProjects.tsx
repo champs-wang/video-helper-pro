@@ -66,7 +66,14 @@ export function RecentProjects() {
                         </div>
                         <div className="mt-4 pt-3 2xl:mt-6 2xl:pt-4 border-t border-stone-100 flex items-center justify-between">
                             <span className="text-[10px] 2xl:text-sm text-stone-400 font-medium">
-                                {new Date(project.updatedAtMs).toLocaleDateString()}
+                                {new Date(project.updatedAtMs).toLocaleString("zh-CN", {
+                                    hour12: false,
+                                    year: "numeric",
+                                    month: "numeric",
+                                    day: "numeric",
+                                    hour: "2-digit",
+                                    minute: "2-digit",
+                                })}
                             </span>
                             <span className="text-[10px] 2xl:text-sm font-bold text-stone-900 opacity-0 group-hover:opacity-100 transition-opacity">
                                 OPEN →

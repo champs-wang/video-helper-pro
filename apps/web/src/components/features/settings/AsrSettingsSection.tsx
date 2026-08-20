@@ -7,8 +7,11 @@ import {
     useActiveAsrSettings,
     useAddCustomAsrModel,
     useAsrCatalog,
+    useAsrLocalCatalog,
+    useDeleteAsrLocalModel,
     useDeleteAsrProviderSecret,
     useDeleteCustomAsrModel,
+    usePrefetchAsrModel,
     useRemoteAsrModels,
     useTestAsrProviderSettings,
     useUpdateActiveAsrSettings,
@@ -110,6 +113,9 @@ export function AsrSettingsSection() {
     const tRoot = useTranslations("Settings");
     const { data: catalog, isLoading: catalogLoading, isError: catalogError } = useAsrCatalog();
     const { data: activeData, isLoading: activeLoading } = useActiveAsrSettings();
+    const { data: localCatalog } = useAsrLocalCatalog();
+    const prefetchModel = usePrefetchAsrModel();
+    const deleteLocalModel = useDeleteAsrLocalModel();
     const updateActive = useUpdateActiveAsrSettings();
     const updateSecret = useUpdateAsrProviderSecret();
     const deleteSecret = useDeleteAsrProviderSecret();
@@ -120,6 +126,10 @@ export function AsrSettingsSection() {
     const [selectedModelId, setSelectedModelId] = useState("");
     const [cloudEnabled, setCloudEnabled] = useState(true);
     const [fallbackToLocal, setFallbackToLocal] = useState(true);
+    const [localModelSize, setLocalModelSize] = useState("base");
+    const [segmentMode, setSegmentMode] = useState<"auto" | "fixed" | "pause">("auto");
+    const [segmentSeconds, setSegmentSeconds] = useState(10);
+    const [pauseSeconds, setPauseSeconds] = useState(1);
     const [apiKeyDraft, setApiKeyDraft] = useState("");
     const [isEditingKey, setIsEditingKey] = useState(false);
     const [isAddingModel, setIsAddingModel] = useState(false);
@@ -130,6 +140,14 @@ export function AsrSettingsSection() {
         if (activeData.modelId) setSelectedModelId(activeData.modelId);
         setCloudEnabled(activeData.cloudEnabled);
         setFallbackToLocal(activeData.fallbackToLocal);
+        if (activeData.localModelSize) setLocalModelSize(activeData.localModelSize);
+        if (activeData.segmentMode) setSegmentMode(activeData.segmentMode);
+        if (typeof activeData.segmentSeconds === "number" && activeData.segmentSeconds > 0) {
+            setSegmentSeconds(activeData.segmentSeconds);
+        }
+        if (typeof activeData.pauseSeconds === "number" && activeData.pauseSeconds > 0) {
+            setPauseSeconds(activeData.pauseSeconds);
+        }
     }, [activeData]);
 
     const selectedProvider = useMemo(
@@ -164,18 +182,36 @@ export function AsrSettingsSection() {
     };
 
     const handleSaveActive = async () => {
-        if (!selectedModelId.trim()) {
-            toast.error(tRoot("noModelsYet"));
-            return;
-        }
         try {
             await updateActive.mutateAsync({
                 cloudEnabled,
                 providerId: selectedProviderId,
                 modelId: selectedModelId,
+                localModelSize,
+                segmentMode,
+                segmentSeconds,
+                pauseSeconds,
                 fallbackToLocal,
             });
             toast.success(t("saved"));
+        } catch (e) {
+            toast.error(String(e));
+        }
+    };
+
+    const handleDownloadLocalModel = async (modelSize: string) => {
+        try {
+            await prefetchModel.mutateAsync(modelSize);
+            toast.success(t("modelDownloaded", { model: modelSize }));
+        } catch (e) {
+            toast.error(String(e));
+        }
+    };
+
+    const handleDeleteLocalModel = async (modelSize: string) => {
+        try {
+            await deleteLocalModel.mutateAsync(modelSize);
+            toast.success(t("modelDeleted", { model: modelSize }));
         } catch (e) {
             toast.error(String(e));
         }
@@ -441,7 +477,7 @@ export function AsrSettingsSection() {
                     <button
                         type="button"
                         onClick={handleSaveActive}
-                        disabled={updateActive.isPending || !selectedModelId.trim()}
+                        disabled={updateActive.isPending}
                         className="px-4 py-2 rounded-lg bg-stone-900 text-white text-sm disabled:opacity-50"
                     >
                         {updateActive.isPending ? tRoot("saving") : t("saveActive")}
@@ -453,6 +489,130 @@ export function AsrSettingsSection() {
                         className="px-4 py-2 rounded-lg border border-stone-200 text-sm disabled:opacity-50"
                     >
                         {testProvider.isPending ? tRoot("testing") : tRoot("testConnection")}
+                    </button>
+                </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-stone-200 shadow-sm p-6 space-y-5">
+                <div>
+                    <h3 className="text-sm font-semibold text-stone-800">{t("localTitle")}</h3>
+                    <p className="text-xs text-stone-500 mt-0.5">{t("localDesc")}</p>
+                </div>
+
+                <div>
+                    <label className="block text-xs font-medium text-stone-600 uppercase tracking-wide mb-1.5">
+                        {t("localModelLabel")}
+                    </label>
+                    <select
+                        className="w-full rounded-lg border border-stone-200 px-3 py-2 text-sm"
+                        value={localModelSize}
+                        onChange={(e) => setLocalModelSize(e.target.value)}
+                    >
+                        {(localCatalog?.models ?? []).map((m) => {
+                            const installed = (localCatalog?.installed ?? []).includes(m.modelSize);
+                            return (
+                                <option key={m.modelSize} value={m.modelSize}>
+                                    {m.displayName}（{m.sizeHint} · {t("speedLabel")}: {m.speedHint} · {t("accuracyLabel")}: {m.accuracyHint}
+                                    {installed ? ` · ${t("installedLabel")}` : ""}）
+                                </option>
+                            );
+                        })}
+                    </select>
+                    {!localCatalog ? (
+                        <p className="text-xs text-stone-500 mt-1">{tRoot("loading")}</p>
+                    ) : !(localCatalog.installed ?? []).includes(localModelSize) ? (
+                        <div className="mt-2 flex items-center gap-2">
+                            <span className="text-xs text-amber-700 bg-amber-50 border border-amber-100 rounded-lg px-2 py-1">
+                                {t("modelNotInstalled")}
+                            </span>
+                            <button
+                                type="button"
+                                onClick={() => handleDownloadLocalModel(localModelSize)}
+                                disabled={prefetchModel.isPending}
+                                className="px-3 py-1 rounded-lg bg-blue-600 text-white text-xs disabled:opacity-50"
+                            >
+                                {prefetchModel.isPending ? t("downloading") : t("downloadModel")}
+                            </button>
+                        </div>
+                    ) : (
+                        <div className="mt-2 flex items-center gap-2">
+                            <span className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-100 rounded-lg px-2 py-1">
+                                {t("installedLabel")}
+                            </span>
+                            <button
+                                type="button"
+                                onClick={() => handleDeleteLocalModel(localModelSize)}
+                                disabled={deleteLocalModel.isPending}
+                                className="px-3 py-1 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs hover:bg-red-100 disabled:opacity-50"
+                            >
+                                {deleteLocalModel.isPending ? t("deleting") : t("deleteModel")}
+                            </button>
+                        </div>
+                    )}
+                </div>
+
+                <div className="border-t border-stone-100 pt-4 space-y-4">
+                    <div>
+                        <label className="block text-xs font-medium text-stone-600 uppercase tracking-wide mb-1.5">
+                            {t("segmentModeLabel")}
+                        </label>
+                        <div className="space-y-2">
+                            {(["auto", "fixed", "pause"] as const).map((mode) => (
+                                <label key={mode} className="flex items-start gap-2 text-sm text-stone-700">
+                                    <input
+                                        type="radio"
+                                        checked={segmentMode === mode}
+                                        onChange={() => setSegmentMode(mode)}
+                                        className="mt-0.5"
+                                    />
+                                    <span>
+                                        <span className="font-medium">{t(`segmentMode.${mode}.title`)}</span>
+                                        <span className="block text-xs text-stone-500">{t(`segmentMode.${mode}.desc`)}</span>
+                                    </span>
+                                </label>
+                            ))}
+                        </div>
+                    </div>
+
+                    {segmentMode === "fixed" && (
+                        <div className="flex items-center gap-2">
+                            <label className="text-sm text-stone-600">{t("fixedSecondsLabel")}</label>
+                            <input
+                                type="number"
+                                min={1}
+                                max={300}
+                                value={segmentSeconds}
+                                onChange={(e) => setSegmentSeconds(Number(e.target.value) || 0)}
+                                className="w-24 rounded-lg border border-stone-200 px-3 py-2 text-sm"
+                            />
+                            <span className="text-xs text-stone-500">{t("secondsUnit")}</span>
+                        </div>
+                    )}
+                    {segmentMode === "pause" && (
+                        <div className="flex items-center gap-2">
+                            <label className="text-sm text-stone-600">{t("pauseSecondsLabel")}</label>
+                            <input
+                                type="number"
+                                min={0.1}
+                                max={30}
+                                step={0.1}
+                                value={pauseSeconds}
+                                onChange={(e) => setPauseSeconds(Number(e.target.value) || 0)}
+                                className="w-24 rounded-lg border border-stone-200 px-3 py-2 text-sm"
+                            />
+                            <span className="text-xs text-stone-500">{t("secondsUnit")}</span>
+                        </div>
+                    )}
+                </div>
+
+                <div className="border-t border-stone-100 pt-4 flex flex-wrap gap-3">
+                    <button
+                        type="button"
+                        onClick={handleSaveActive}
+                        disabled={updateActive.isPending}
+                        className="px-4 py-2 rounded-lg bg-stone-900 text-white text-sm disabled:opacity-50"
+                    >
+                        {updateActive.isPending ? tRoot("saving") : t("saveLocalActive")}
                     </button>
                 </div>
             </div>

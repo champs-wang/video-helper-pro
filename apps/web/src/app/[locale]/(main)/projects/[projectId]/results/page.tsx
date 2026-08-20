@@ -284,6 +284,19 @@ export default function ResultPage() {
     });
     const resultJobRunning = resultJob?.status === "running" || resultJob?.status === "queued";
 
+    // 重跑状态监听：关联 job 从 running 变为终态时，刷新结果数据。
+    const [prevResultJobStatus, setPrevResultJobStatus] = useState<string | null>(null);
+    useEffect(() => {
+        if (!resultJob) return;
+        const status = resultJob.status;
+        const terminal = status === "succeeded" || status === "failed" || status === "canceled";
+        if (prevResultJobStatus === "running" && terminal) {
+            queryClient.invalidateQueries({ queryKey: queryKeys.result(projectId) });
+            queryClient.invalidateQueries({ queryKey: queryKeys.transcription(projectId) });
+        }
+        setPrevResultJobStatus(status);
+    }, [resultJob?.status, prevResultJobStatus, projectId, queryClient]);
+
     // Raw per-sentence transcript (transcript.json based) for the transcript panel.
     const { data: transcription, isLoading: transcriptionLoading } = useTranscription(projectId, {
         enabled: !!result,
@@ -394,10 +407,9 @@ export default function ResultPage() {
 
     // 1. If we have a result, show the dashboard (Happy path)
     if (result) {
-        // 若关联 job 仍在运行（如用户重跑某步骤），切回进度视图
-        if (resultJobRunning && resultJob) {
-            return <JobProgress jobId={resultJob.jobId} projectId={projectId} onDelete={handleDelete} />;
-        }
+        // 关联 job 重跑时保持结果页原位显示，由步骤卡展示 running 状态与进度，
+        // 不再切回进度视图，避免页面反复切换造成闪烁。
+        // 若重跑导致 result 被后端移除，下方 resultIs404 分支会自动兜底到进度页。
 
         // 获取视频资源 URL
         const videoAsset = result.assetRefs?.find((ref) => ref.kind === "video");
@@ -412,7 +424,7 @@ export default function ResultPage() {
                         <h2 className="text-lg font-semibold text-stone-900 mb-3">
                             {t("stepsTitle")}
                         </h2>
-                        <AnalysisStepCards job={resultJob} jobRunning={false} canRerun />
+                        <AnalysisStepCards job={resultJob} jobRunning={resultJobRunning} canRerun />
                     </section>
                 )}
 

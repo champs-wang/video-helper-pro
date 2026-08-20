@@ -7,6 +7,7 @@ import type {
     AsrSecretRequest,
     AsrTestResponse,
     AddCustomAsrModelRequest,
+    LocalAsrCatalogResponse,
     OkResponse,
     UpdateAsrActiveRequest,
 } from "../contracts/asrSettingsTypes";
@@ -75,10 +76,20 @@ export async function deleteCustomAsrModel(providerId: string, modelId: string):
     });
 }
 
+export async function fetchAsrLocalCatalog(): Promise<LocalAsrCatalogResponse> {
+    return apiFetch<LocalAsrCatalogResponse>(`${config.apiBaseUrl}${endpoints.asrLocalCatalog()}`);
+}
+
 export async function prefetchAsrModel(modelSize?: string): Promise<OkResponse> {
     return apiFetch<OkResponse>(`${config.apiBaseUrl}${endpoints.asrPrefetch()}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ modelSize: modelSize ?? "base" }),
+    });
+}
+
+export async function deleteAsrLocalModel(modelSize: string): Promise<OkResponse> {
+    return apiFetch<OkResponse>(`${config.apiBaseUrl}${endpoints.asrLocalModel(modelSize)}`, {
+        method: "DELETE",
     });
 }

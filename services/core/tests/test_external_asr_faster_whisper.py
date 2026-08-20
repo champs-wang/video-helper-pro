@@ -41,6 +41,12 @@ def test_prefetch_faster_whisper_model_auto_endpoint_fallback(tmp_path: Path, mo
 	# Redirect DATA_DIR to a temp path.
 	monkeypatch.setattr("core.external.asr_faster_whisper.get_data_dir", lambda: tmp_path)
 
+	# ModelScope must fail so the test exercises the HF endpoint fallback path.
+	def fake_modelscope(*, model_size: str, model_dir: Path):
+		raise RuntimeError("ConnectionError: timed out")
+
+	monkeypatch.setattr("core.external.asr_faster_whisper._download_model_from_modelscope", fake_modelscope)
+
 	endpoints_seen: list[str | None] = []
 
 	def fake_download_model(model_size: str, *, output_dir: str, cache_dir=None, local_files_only: bool = False):
@@ -69,6 +75,12 @@ def test_prefetch_faster_whisper_model_error_includes_endpoints_tried(tmp_path: 
 	monkeypatch.delenv("HF_ENDPOINT", raising=False)
 	monkeypatch.setattr("core.external.asr_faster_whisper.get_data_dir", lambda: tmp_path)
 
+	# ModelScope must fail so the test exercises the HF endpoint fallback path.
+	def fake_modelscope(*, model_size: str, model_dir: Path):
+		raise RuntimeError("ReadTimeout: timed out")
+
+	monkeypatch.setattr("core.external.asr_faster_whisper._download_model_from_modelscope", fake_modelscope)
+
 	def fake_download_model(model_size: str, *, output_dir: str, cache_dir=None, local_files_only: bool = False):
 		raise RuntimeError("ReadTimeout: timed out")
 
@@ -83,6 +95,36 @@ def test_prefetch_faster_whisper_model_error_includes_endpoints_tried(tmp_path: 
 	assert "endpointsTried" in e.value.details
 	assert "https://hf-mirror.com" in (e.value.details.get("endpointsTried") or [])
 	assert "hint" in e.value.details
+
+
+def test_prefetch_faster_whisper_model_uses_modelscope_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+	monkeypatch.delenv("HF_ENDPOINT", raising=False)
+	monkeypatch.setattr("core.external.asr_faster_whisper.get_data_dir", lambda: tmp_path)
+
+	modelscope_calls = {"n": 0}
+	download_calls = {"n": 0}
+
+	def fake_modelscope(*, model_size: str, model_dir: Path):
+		modelscope_calls["n"] += 1
+		model_dir.mkdir(parents=True, exist_ok=True)
+		(model_dir / "config.json").write_text("{}", encoding="utf-8")
+		(model_dir / "model.bin").write_bytes(b"x")
+		(model_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+		(model_dir / "vocabulary.txt").write_text("x", encoding="utf-8")
+
+	def fake_download_model(model_size: str, *, output_dir: str, cache_dir=None, local_files_only: bool = False):
+		download_calls["n"] += 1
+		raise AssertionError("HF download should not be reached when ModelScope succeeds")
+
+	def fake_loader():
+		return object(), fake_download_model
+
+	monkeypatch.setattr("core.external.asr_faster_whisper._download_model_from_modelscope", fake_modelscope)
+	monkeypatch.setattr("core.external.asr_faster_whisper._load_faster_whisper", fake_loader)
+	res = prefetch_faster_whisper_model(model_size="base")
+	assert res["ok"] is True
+	assert modelscope_calls["n"] == 1
+	assert download_calls["n"] == 0
 
 
 def test_transcribe_with_faster_whisper_model_cached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

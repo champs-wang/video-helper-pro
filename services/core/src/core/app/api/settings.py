@@ -62,6 +62,8 @@ from core.schemas.settings import (
 	PutAsrProviderSecretRequestDTO,
 	AsrActiveTestDTO,
 	ProviderAsrTestRequestDTO,
+	LocalAsrCatalogDTO,
+	LocalAsrModelDTO,
 	OkDTO,
 	PutLLMActiveRequestDTO,
 	PutLLMProviderSecretRequestDTO,
@@ -80,7 +82,13 @@ from core.llm.provider_profile import resolve_builtin_provider
 from core.settings import get_effective_analyze_settings
 from core.db.session import get_data_dir
 
-from core.external.asr_faster_whisper import AsrError, prefetch_faster_whisper_model
+from core.external.asr_faster_whisper import (
+	AsrError,
+	_looks_like_model_dir,
+	_model_dir_for_size,
+	delete_faster_whisper_model,
+	prefetch_faster_whisper_model,
+)
 from core.asr.catalog import asr_model_exists, find_asr_provider, list_asr_catalog_providers
 from core.asr.remote_model_list import fetch_remote_asr_models_for_provider
 from core.asr.runtime import AsrRuntimeSettings, _local_transcribe_settings, asr_runtime_for_jobs, validate_asr_runtime
@@ -101,6 +109,56 @@ from core.db.repositories.asr_settings import (
 router = APIRouter(tags=["settings"])
 
 logger = logging.getLogger(__name__)
+
+# Local faster-whisper model options exposed in the settings page.
+# modelSize must be a valid faster-whisper download_model size (Systran/faster-whisper-*).
+_LOCAL_ASR_MODELS: list[dict] = [
+	{
+		"modelSize": "base",
+		"displayName": "base",
+		"sizeHint": "~74 MB",
+		"speedHint": "fastest",
+		"accuracyHint": "low",
+	},
+	{
+		"modelSize": "small",
+		"displayName": "small",
+		"sizeHint": "~244 MB",
+		"speedHint": "fast",
+		"accuracyHint": "medium",
+	},
+	{
+		"modelSize": "medium",
+		"displayName": "medium",
+		"sizeHint": "~769 MB",
+		"speedHint": "slow",
+		"accuracyHint": "good",
+	},
+	{
+		"modelSize": "large-v3",
+		"displayName": "large-v3",
+		"sizeHint": "~1.5 GB",
+		"speedHint": "slowest",
+		"accuracyHint": "best",
+	},
+	{
+		"modelSize": "large-v3-turbo",
+		"displayName": "large-v3-turbo",
+		"sizeHint": "~809 MB",
+		"speedHint": "fast",
+		"accuracyHint": "near large-v3",
+	},
+]
+
+
+def _local_asr_installed_sizes() -> list[str]:
+	data_dir = get_data_dir()
+	installed: list[str] = []
+	for item in _LOCAL_ASR_MODELS:
+		model_dir = _model_dir_for_size(data_dir=data_dir, model_size=item["modelSize"])
+		if _looks_like_model_dir(model_dir):
+			installed.append(item["modelSize"])
+	return installed
 
 
 def _now_ms() -> int:
@@ -1326,7 +1384,9 @@ def get_asr_active_api(request: Request, session: Session = Depends(get_db_sessi
 	model_id = str(active.get("modelId") or "").strip()
 	meta = get_asr_provider_secret_meta(session, provider_id=provider_id)
 	has_key = bool(meta.get("hasKey")) if isinstance(meta, dict) else False
-	local_model_size, local_device = _local_transcribe_settings()
+	env_model_size, env_device = _local_transcribe_settings()
+	local_model_size = str(active.get("localModelSize") or env_model_size).strip() or "base"
+	local_device = str(active.get("localDevice") or env_device).strip() or "auto"
 
 	return AsrActiveDTO(
 		configured=True,
@@ -1335,6 +1395,9 @@ def get_asr_active_api(request: Request, session: Session = Depends(get_db_sessi
 		modelId=model_id or None,
 		localModelSize=local_model_size,
 		localDevice=local_device,
+		segmentMode=str(active.get("segmentMode") or "auto"),
+		segmentSeconds=int(active.get("segmentSeconds") or 0),
+		pauseSeconds=int(active.get("pauseSeconds") or 0),
 		fallbackToLocal=bool(active.get("fallbackToLocal", True)),
 		hasKey=has_key,
 		updatedAtMs=int(active.get("updatedAtMs") or 0),
@@ -1370,14 +1433,24 @@ def put_asr_active_api(
 			),
 		)
 
-	local_model_size, local_device = _local_transcribe_settings()
+	env_model_size, env_device = _local_transcribe_settings()
+	active = get_asr_active(session)
+	segment_mode = (body.segmentMode or (active or {}).get("segmentMode") or "auto").strip()
+	if segment_mode not in {"auto", "fixed", "pause"}:
+		segment_mode = "auto"
+	segment_seconds = body.segmentSeconds if body.segmentSeconds is not None else (active or {}).get("segmentSeconds") or 0
+	pause_seconds = body.pauseSeconds if body.pauseSeconds is not None else (active or {}).get("pauseSeconds") or 0
+
 	set_asr_active(
 		session,
 		cloud_enabled=bool(body.cloudEnabled),
 		provider_id=provider_id,
 		model_id=model_id,
-		local_model_size=local_model_size,
-		local_device=local_device,
+		local_model_size=(body.localModelSize or env_model_size).strip() or "base",
+		local_device=(body.localDevice or env_device).strip() or "auto",
+		segment_mode=segment_mode,
+		segment_seconds=max(0, int(segment_seconds or 0)),
+		pause_seconds=max(0, int(pause_seconds or 0)),
 		fallback_to_local=bool(body.fallbackToLocal),
 		now_ms=_now_ms(),
 	)
@@ -1462,6 +1535,9 @@ def _asr_runtime_from_request(
 			model_id=(model_id or runtime.model_id).strip(),
 			local_model_size=runtime.local_model_size,
 			local_device=runtime.local_device,
+			segment_mode=runtime.segment_mode,
+			segment_seconds=runtime.segment_seconds,
+			pause_seconds=runtime.pause_seconds,
 			fallback_to_local=runtime.fallback_to_local,
 			api_key=api_key,
 			configured=True,
@@ -1584,6 +1660,20 @@ def delete_custom_asr_model_api(
 	return OkDTO(ok=True)
 
 
+# ─── ASR Local Model Catalog ────────────────────────────────────────────────
+
+
+@router.get("/settings/asr/local-catalog", response_model=LocalAsrCatalogDTO)
+def get_asr_local_catalog_api():
+	"""List available local faster-whisper model sizes and which are installed."""
+	installed = _local_asr_installed_sizes()
+	return LocalAsrCatalogDTO(
+		models=[LocalAsrModelDTO(**item) for item in _LOCAL_ASR_MODELS],
+		installed=installed,
+		updatedAtMs=int(__import__("time").time() * 1000),
+	)
+
+
 # ─── ASR Model Prefetch ─────────────────────────────────────────────────────
 
 
@@ -1599,6 +1689,35 @@ def prefetch_asr_model(request: Request, body: AsrPrefetchRequestDTO):
 			status_code=400,
 			content=build_error_envelope(
 				code=ErrorCode.VALIDATION_ERROR,
+				message=str(e),
+				details=getattr(e, "details", None) or {"reason": getattr(e, "kind", None) or "model_missing"},
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+
+
+@router.delete("/settings/asr/local-models/{model_size}", response_model=OkDTO)
+def delete_asr_local_model_api(request: Request, model_size: str):
+	"""Delete a downloaded faster-whisper model directory to free disk space."""
+	ms = (model_size or "").strip()
+	known = {item["modelSize"] for item in _LOCAL_ASR_MODELS}
+	if ms not in known:
+		return JSONResponse(
+			status_code=404,
+			content=build_error_envelope(
+				code=ErrorCode.MODEL_NOT_FOUND,
+				message=f"unknown local asr model size: {ms}",
+				request_id=getattr(request.state, "request_id", None),
+			),
+		)
+	try:
+		delete_faster_whisper_model(model_size=ms)
+		return OkDTO(ok=True)
+	except AsrError as e:
+		return JSONResponse(
+			status_code=404,
+			content=build_error_envelope(
+				code=ErrorCode.MODEL_NOT_FOUND,
 				message=str(e),
 				details=getattr(e, "details", None) or {"reason": getattr(e, "kind", None) or "model_missing"},
 				request_id=getattr(request.state, "request_id", None),

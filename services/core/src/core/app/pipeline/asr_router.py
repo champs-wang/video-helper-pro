@@ -30,6 +30,10 @@ def _local_transcribe(
 		audio_path=audio_path,
 		model_size=settings.local_model_size,
 		device=settings.local_device,
+		language="zh",
+		segment_mode=settings.segment_mode,
+		segment_seconds=settings.segment_seconds,
+		pause_seconds=settings.pause_seconds,
 	)
 
 

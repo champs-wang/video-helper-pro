@@ -4,9 +4,12 @@ import {
     deleteAsrProviderSecret,
     fetchActiveAsrSettings,
     fetchAsrCatalog,
+    fetchAsrLocalCatalog,
     fetchAsrRemoteModels,
     addCustomAsrModel,
+    deleteAsrLocalModel,
     deleteCustomAsrModel,
+    prefetchAsrModel,
     testActiveAsrSettings,
     testAsrProviderSettings,
     updateActiveAsrSettings,
@@ -18,6 +21,13 @@ export function useAsrCatalog() {
     return useQuery({
         queryKey: queryKeys.asrCatalog,
         queryFn: fetchAsrCatalog,
+    });
+}
+
+export function useAsrLocalCatalog() {
+    return useQuery({
+        queryKey: queryKeys.asrLocalCatalog,
+        queryFn: fetchAsrLocalCatalog,
     });
 }
 
@@ -56,6 +66,28 @@ export function useDeleteCustomAsrModel() {
         onSuccess: (_data, { providerId }) => {
             queryClient.invalidateQueries({ queryKey: queryKeys.asrCatalog });
             queryClient.invalidateQueries({ queryKey: queryKeys.asrRemoteModels(providerId) });
+        },
+    });
+}
+
+export function usePrefetchAsrModel() {
+    const queryClient = useQueryClient();
+    return useMutation({
+        mutationFn: (modelSize?: string) => prefetchAsrModel(modelSize),
+        onSuccess: () => {
+            queryClient.invalidateQueries({ queryKey: queryKeys.asrLocalCatalog });
+            queryClient.invalidateQueries({ queryKey: queryKeys.asrActive });
+        },
+    });
+}
+
+export function useDeleteAsrLocalModel() {
+    const queryClient = useQueryClient();
+    return useMutation({
+        mutationFn: (modelSize: string) => deleteAsrLocalModel(modelSize),
+        onSuccess: () => {
+            queryClient.invalidateQueries({ queryKey: queryKeys.asrLocalCatalog });
+            queryClient.invalidateQueries({ queryKey: queryKeys.asrActive });
         },
     });
 }

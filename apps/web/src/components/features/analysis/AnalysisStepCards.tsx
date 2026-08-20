@@ -1,10 +1,11 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
+import { useQueryClient } from "@tanstack/react-query";
 import type { Job, JobStep, PublicStage } from "@/lib/contracts/types";
+import { queryKeys } from "@/lib/api/queryKeys";
 import { useRerunJobStepMutation, useStopJobStepMutation } from "@/lib/api/jobQueries";
 
 const PUBLIC_STAGES_ORDER: PublicStage[] = [
@@ -30,6 +31,17 @@ function formatCountdown(totalSeconds: number): string {
     return `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
 }
 
+function formatDuration(durationMs: number): string {
+    if (durationMs < 1000) return "<1s";
+    const totalSeconds = Math.max(0, Math.floor(durationMs / 1000));
+    if (totalSeconds < 60) return `${totalSeconds}s`;
+    const mm = Math.floor(totalSeconds / 60);
+    const ss = totalSeconds % 60;
+    if (mm < 60) return `${mm}m ${ss}s`;
+    const hh = Math.floor(mm / 60);
+    return `${hh}h ${mm % 60}m ${ss}s`;
+}
+
 type StepCardProps = {
     step: JobStep | undefined;
     stage: PublicStage;
@@ -38,9 +50,31 @@ type StepCardProps = {
     jobId: string;
 };
 
+/** 解析转录模型字段，返回具体模型名与提供商标签。
+ * 后端格式：云端 "volcengine / volc.bigasr.auc"，本地 "faster-whisper-base"。
+ */
+function formatTranscribeModel(model: string): { modelName: string; providerLabel: string } {
+    const trimmed = model.trim();
+    const slashIdx = trimmed.lastIndexOf("/");
+    if (slashIdx >= 0) {
+        const provider = trimmed.slice(0, slashIdx).trim();
+        const modelName = trimmed.slice(slashIdx + 1).trim();
+        const providerMap: Record<string, string> = {
+            volcengine: "火山引擎",
+            openai: "OpenAI",
+            local: "本地",
+        };
+        return { modelName, providerLabel: providerMap[provider] ?? provider };
+    }
+    if (trimmed.startsWith("faster-whisper-")) {
+        return { modelName: trimmed, providerLabel: "本地" };
+    }
+    return { modelName: trimmed, providerLabel: "" };
+}
+
 function StepCard({ step, stage, jobRunning, canRerun, jobId }: StepCardProps) {
     const t = useTranslations("Results.progress");
-    const router = useRouter();
+    const queryClient = useQueryClient();
     const label = t(STEP_LABEL_KEYS[stage]);
     const rerunMutation = useRerunJobStepMutation(jobId);
     const stopMutation = useStopJobStepMutation(jobId);
@@ -50,6 +84,7 @@ function StepCard({ step, stage, jobRunning, canRerun, jobId }: StepCardProps) {
     const startedAtMs = step?.startedAtMs ?? null;
     const error = step?.error ?? null;
     const attempt = step?.attempt ?? 0;
+    const durationMs = step?.durationMs ?? null;
 
     const isRunning = status === "running";
     const isSucceeded = status === "succeeded";
@@ -115,9 +150,20 @@ function StepCard({ step, stage, jobRunning, canRerun, jobId }: StepCardProps) {
                     ) : null}
                 </div>
                 {step?.model ? (
-                    <p className="text-xs text-stone-500 mt-0.5 truncate" title={step.model}>
-                        {t("modelLabel")}: {step.model}
-                    </p>
+                    stage === "transcribe" ? (
+                        <p className="text-xs text-stone-500 mt-0.5 truncate" title={step.model}>
+                            {t("transcribeModelLabel")}: {formatTranscribeModel(step.model).modelName}
+                            {formatTranscribeModel(step.model).providerLabel ? (
+                                <span className="text-stone-400">
+                                    （{formatTranscribeModel(step.model).providerLabel}）
+                                </span>
+                            ) : null}
+                        </p>
+                    ) : (
+                        <p className="text-xs text-stone-500 mt-0.5 truncate" title={step.model}>
+                            {t("modelLabel")}: {step.model}
+                        </p>
+                    )
                 ) : null}
                 {step?.source ? (
                     /^https?:\/\//i.test(step.source) ? (
@@ -150,6 +196,22 @@ function StepCard({ step, stage, jobRunning, canRerun, jobId }: StepCardProps) {
                     <p className="text-xs text-red-600 mt-0.5 truncate">{error.message}</p>
                 ) : null}
             </div>
+
+            {/* Duration (completed steps) */}
+            {!isRunning && durationMs != null ? (
+                <span
+                    className={`flex-shrink-0 text-xs font-mono tabular-nums px-2 py-0.5 rounded-full ${
+                        isSucceeded
+                            ? "text-emerald-700 bg-emerald-100 border border-emerald-200"
+                            : isFailed
+                            ? "text-red-700 bg-red-100 border border-red-200"
+                            : "text-stone-500 bg-stone-100 border border-stone-200"
+                    }`}
+                    title={t("stepDurationHint")}
+                >
+                    {formatDuration(durationMs)}
+                </span>
+            ) : null}
 
             {/* Countdown */}
             {isRunning && remainingS >= 0 ? (
@@ -188,10 +250,28 @@ function StepCard({ step, stage, jobRunning, canRerun, jobId }: StepCardProps) {
                     onClick={() =>
                         rerunMutation.mutate(stage, {
                             onSuccess: () => {
-                                // 重跑开始后立即切换到带 jobId 的进度视图：
-                                // URL 语义与状态机保持一致，避免结果页隐式切换造成界面闪烁。
-                                const pathname = window.location.pathname;
-                                router.replace(`${pathname}?jobId=${jobId}`, { scroll: false });
+                                // 重跑开始后原地更新缓存，不切换页面：
+                                // 步骤卡自动显示 running 状态 + 倒计时，
+                                // 避免进度/结果视图切换造成界面闪烁。
+                                queryClient.setQueryData<Job>(queryKeys.job(jobId), (old) => {
+                                    if (!old) return old;
+                                    return {
+                                        ...old,
+                                        status: "running",
+                                        stage: stage as Job["stage"],
+                                        steps: (old.steps ?? []).map((s) =>
+                                            s.stage === stage
+                                                ? {
+                                                      ...s,
+                                                      status: "running",
+                                                      startedAtMs: Date.now(),
+                                                      durationMs: null,
+                                                      finishedAtMs: null,
+                                                  }
+                                                : s,
+                                        ),
+                                    };
+                                });
                             },
                         })
                     }

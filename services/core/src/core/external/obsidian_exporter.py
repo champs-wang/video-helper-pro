@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+from core.asr.runtime import asr_runtime_for_jobs
 from core.db.models.asset import Asset
 from core.db.models.project import Project
 from core.db.repositories.app_settings import get_app_setting
@@ -505,6 +506,7 @@ def write_stage_artifacts(
                 title=title,
                 source_url=source_url,
                 video_target=video_target,
+                session=session,
             ),
             encoding="utf-8",
         )
@@ -530,6 +532,7 @@ def write_stage_artifacts(
                 title=title,
                 source_url=source_url,
                 video_target=None,
+                job=job,
             ),
             encoding="utf-8",
         )
@@ -619,6 +622,7 @@ def auto_export_analysis_to_obsidian(
             title=title,
             source_url=source_url,
             video_target=video_target,
+            session=session,
         ),
         encoding="utf-8",
     )
@@ -631,6 +635,7 @@ def auto_export_analysis_to_obsidian(
             title=title,
             source_url=source_url,
             video_target=video_target,
+            job=job,
         ),
         encoding="utf-8",
     )
@@ -654,12 +659,103 @@ def auto_export_analysis_to_obsidian(
     return created
 
 
+_PROVIDER_LABELS = {
+    "volcengine": "火山引擎",
+    "openai": "OpenAI",
+    "dashscope": "阿里云百炼",
+    "faster-whisper": "本地",
+    "ollama": "Ollama",
+    "local": "本地",
+}
+
+
+def _split_provider_model(raw: str) -> tuple[str, str]:
+    """Split a 'provider / model' (or 'provider/model') string.
+
+    Returns (provider, model); (\"\", raw) when no separator is present.
+    """
+    trimmed = (raw or "").strip()
+    if not trimmed:
+        return "", ""
+    for sep in (" / ", "/"):
+        if sep in trimmed:
+            pid, _, model = trimmed.partition(sep)
+            return pid.strip(), model.strip()
+    return "", trimmed
+
+
+def _format_model_label(raw: str) -> str:
+    """Human-readable label for a pipeline step model string.
+
+    'faster-whisper-base'            -> 'faster-whisper-base（本地）'
+    'volcengine / volc.bigasr.auc'   -> 'volc.bigasr.auc（火山引擎）'
+    'ollama / qwen2.5-7b'            -> 'qwen2.5-7b（Ollama）'
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("faster-whisper"):
+        return f"{raw}（本地）"
+    pid, model = _split_provider_model(raw)
+    if model:
+        label = _PROVIDER_LABELS.get(pid, pid)
+        return f"{model}（{label}）"
+    return raw
+
+
+def _job_step_model(job, stage: str) -> str:
+    """Return the model label recorded for a job pipeline step ('' if absent)."""
+    steps = getattr(job, "steps", None)
+    if not isinstance(steps, dict):
+        return ""
+    step = steps.get(stage)
+    if not isinstance(step, dict):
+        return ""
+    return (step.get("model") or "").strip()
+
+
+def _format_transcript_model(*, provider: str, step_model: str | None = None, session: Session | None = None) -> str:
+    """Human-readable transcript model label.
+
+    Prefers the concrete model recorded on the job's transcribe step (e.g.
+    'faster-whisper-base' or 'volcengine / volc.bigasr.auc'). Falls back to the
+    transcript provider field: cloud transcripts store 'provider/model_id',
+    local transcripts store bare 'faster-whisper' without the model size, which
+    we supplement from the current ASR runtime config.
+    """
+    if step_model:
+        return _format_model_label(step_model)
+    trimmed = (provider or "").strip()
+    if not trimmed:
+        return ""
+    if trimmed.startswith("faster-whisper"):
+        if trimmed != "faster-whisper":
+            return f"{trimmed}（本地）"
+        size = "base"
+        if session is not None:
+            try:
+                runtime = asr_runtime_for_jobs(session)
+                size = (getattr(runtime, "local_model_size", "") or "base").strip() or "base"
+            except Exception:
+                size = "base"
+        return f"faster-whisper-{size}（本地）"
+    if "/" in trimmed:
+        pid, _, model = trimmed.partition("/")
+        pid = pid.strip()
+        model = model.strip()
+        if model:
+            label = _PROVIDER_LABELS.get(pid, pid)
+            return f"{model}（{label}）"
+    return trimmed
+
+
 def _build_transcript_markdown(
     *,
     job,
     title: str,
     source_url: str,
     video_target: str | None = None,
+    session: Session | None = None,
 ) -> str:
     """Markdown for the full transcript (segments with timestamps).
 
@@ -686,7 +782,8 @@ def _build_transcript_markdown(
     if provider or language:
         meta = []
         if provider:
-            meta.append(f"Provider: {provider}")
+            step_model = _job_step_model(job, "transcribe")
+            meta.append(f"转录模型: {_format_transcript_model(provider=provider, step_model=step_model, session=session)}")
         if language:
             meta.append(f"Language: {language}")
         lines.append(f"> {', '.join(meta)}")
@@ -723,11 +820,13 @@ def _build_summary_markdown(
     title: str,
     source_url: str,
     video_target: str | None = None,
+    job=None,
 ) -> str:
     """Markdown for the AI summary (note + mindmap + highlights).
 
     When video_target is provided, highlight timestamps become Obsidian
-    media links ([[视频.mp4#t=秒数]]).
+    media links ([[视频.mp4#t=秒数]]). When job is provided, the model used
+    by the analyze step is recorded at the top of the note.
     """
     lines: list[str] = []
     if source_url:
@@ -736,6 +835,11 @@ def _build_summary_markdown(
 
     if video_target:
         lines.append(f"> 🎬 本地视频：[[{video_target}]]")
+        lines.append("")
+
+    analyze_model = _job_step_model(job, "analyze") if job is not None else ""
+    if analyze_model:
+        lines.append(f"> 总结模型: {_format_model_label(analyze_model)}")
         lines.append("")
 
     note_json = _as_json_obj(result.note_json)

@@ -23,6 +23,22 @@ _HF_DEFAULT_ENDPOINT = "https://huggingface.co"
 _HF_MIRROR_ENDPOINT = "https://hf-mirror.com"
 _ASR_DOWNLOAD_MAX_ATTEMPTS = 3
 
+# ModelScope (Alibaba) mirrors Systran/faster-whisper-* repos. It is usually the
+# most reliable source for large model.bin files from mainland China networks,
+# so it is tried first before Hugging Face endpoints.
+_MODELSCOPE_ENDPOINT = "https://modelscope.cn"
+_MODELSCOPE_REPO_PREFIX = "Systran/faster-whisper-"
+# ModelScope does not mirror every Systran/faster-whisper-* repo under the
+# Systran org. Sizes missing there map to a known mirror that keeps the same
+# CTranslate2 file layout (config.json/model.bin/tokenizer.json/vocabulary.*).
+_MODELSCOPE_REPO_OVERRIDES: dict[str, str] = {
+    "large-v3-turbo": "pengzhendong/faster-whisper-large-v3-turbo",
+}
+# Suffixes of files needed at runtime (see _looks_like_model_dir).
+_MODELSCOPE_NEEDED_SUFFIXES = ("config.json", "model.bin", "tokenizer.json", "vocabulary")
+_MODELSCOPE_CONNECT_TIMEOUT_S = 30
+_MODELSCOPE_READ_TIMEOUT_S = 120
+
 
 # Process-local WhisperModel cache.
 # Rationale: initializing WhisperModel can be expensive (model load + CT2 init).
@@ -441,13 +457,135 @@ class AsrError(ValueError):
 
 
 @dataclass(frozen=True)
-class AsrSegment:
+class AsrWord:
 	start_ms: int
 	end_ms: int
 	text: str
 
+@dataclass(frozen=True)
+class AsrSegment:
+	start_ms: int
+	end_ms: int
+	text: str
+	words: list[AsrWord] | None = None
+
 	def to_dict(self) -> dict:
 		return {"startMs": self.start_ms, "endMs": self.end_ms, "text": self.text}
+
+
+def _reflow_segments_for_mode(
+	segments: list[AsrSegment],
+	*,
+	segment_mode: str,
+	segment_seconds: int,
+	pause_seconds: int,
+) -> list[AsrSegment]:
+	"""Rebuild transcript segments according to the user's segmentation preference.
+
+	- auto:  keep faster-whisper's native word/sentence timestamps untouched.
+	- fixed: merge adjacent segments into blocks of roughly `segment_seconds`
+	         (default 10s). A single segment longer than the target stays whole.
+	- pause: merge adjacent segments while the gap between them is below
+	         `pause_seconds` (default 0.5s); a longer silence starts a new block.
+	"""
+	if not segments or segment_mode not in {"fixed", "pause"}:
+		return segments
+
+	if segment_mode == "fixed":
+		target_ms = max(1, int(segment_seconds or 0) * 1000 or 10_000)
+
+		def _split_long(seg: AsrSegment) -> list[AsrSegment]:
+			dur = seg.end_ms - seg.start_ms
+			if dur <= target_ms:
+				return [seg]
+			n = (dur + target_ms - 1) // target_ms
+			pieces: list[AsrSegment] = []
+			text = seg.text or ""
+			chars = len(text)
+			for i in range(n):
+				s = seg.start_ms + int(dur * i / n)
+				e = seg.start_ms + int(dur * (i + 1) / n)
+				a = int(chars * i / n)
+				b = int(chars * (i + 1) / n)
+				pieces.append(AsrSegment(start_ms=s, end_ms=e, text=text[a:b].strip()))
+			return pieces
+
+		# Preferred path: word-level timestamps give precise fixed-length cuts
+		# at word boundaries (e.g. a 30s native segment becomes 4s blocks).
+		all_words: list[AsrWord] = []
+		all_have_words = bool(segments) and all(seg.words for seg in segments)
+		if all_have_words:
+			for seg in segments:
+				all_words.extend(seg.words or [])
+			merged: list[AsrSegment] = []
+			cur_words: list[AsrWord] = []
+			cur_start: int | None = None
+			cur_end: int | None = None
+			for w in all_words:
+				if cur_start is None:
+					cur_start = w.start_ms
+				cur_end = w.end_ms
+				cur_words.append(w)
+				if (cur_end - cur_start) >= target_ms:
+					merged.append(
+						AsrSegment(
+							start_ms=cur_start,
+							end_ms=cur_end,
+							text=" ".join(x.text for x in cur_words if x.text),
+						)
+					)
+					cur_words = []
+					cur_start = None
+					cur_end = None
+			if cur_words and cur_start is not None and cur_end is not None:
+				merged.append(
+					AsrSegment(
+						start_ms=cur_start,
+						end_ms=cur_end,
+						text=" ".join(x.text for x in cur_words if x.text),
+					)
+				)
+			return [s for s in merged if (s.end_ms - s.start_ms) > 0]
+
+		# Fallback without word timestamps: split long segments by ratio,
+		# then merge adjacent pieces up to the target length.
+		expanded: list[AsrSegment] = []
+		for seg in segments:
+			expanded.extend(_split_long(seg))
+		merged = []
+		cur: AsrSegment | None = None
+		for seg in expanded:
+			if cur is None:
+				cur = seg
+				continue
+			cur_dur = cur.end_ms - cur.start_ms
+			if cur_dur + (seg.end_ms - seg.start_ms) <= target_ms:
+				text = " ".join(p for p in (cur.text, seg.text) if p)
+				cur = AsrSegment(start_ms=cur.start_ms, end_ms=seg.end_ms, text=text)
+				continue
+			merged.append(cur)
+			cur = seg
+		if cur is not None and (cur.end_ms - cur.start_ms) > 0:
+			merged.append(cur)
+		return merged
+
+	# pause-based segmentation
+	# pause-based segmentation
+	threshold_ms = max(1, int(pause_seconds or 0) * 1000 or 500)
+	merged = []
+	cur = segments[0]
+	for seg in segments[1:]:
+		gap_ms = seg.start_ms - cur.end_ms
+		if gap_ms < threshold_ms:
+			text = " ".join(p for p in (cur.text, seg.text) if p)
+			cur = AsrSegment(start_ms=cur.start_ms, end_ms=seg.end_ms, text=text)
+		else:
+			if (cur.end_ms - cur.start_ms) > 0:
+				merged.append(cur)
+			cur = seg
+	if (cur.end_ms - cur.start_ms) > 0:
+		merged.append(cur)
+	return merged
 
 
 @dataclass(frozen=True)
@@ -652,6 +790,77 @@ def _temp_env(updates: dict[str, str | None]):
 				os.environ[k] = prev
 
 
+def _modelscope_file_list(repo: str) -> list[str]:
+	"""List downloadable file paths from a ModelScope model repo (best-effort)."""
+	import json
+	import urllib.request
+
+	url = f"{_MODELSCOPE_ENDPOINT}/api/v1/models/{repo}/repo/files?Revision=master"
+	req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; video-helper/1.0)"})
+	with urllib.request.urlopen(req, timeout=_MODELSCOPE_CONNECT_TIMEOUT_S) as resp:
+		payload = json.loads(resp.read().decode("utf-8"))
+	files = (payload.get("Data") or {}).get("Files") or []
+	paths = [f.get("Path") for f in files if isinstance(f, dict) and f.get("Path")]
+	# Skip repo metadata/readme files; they are not needed at runtime.
+	return [
+		p
+		for p in paths
+		if not p.startswith(".")
+		and p not in ("README.md", "configuration.json")
+	]
+
+
+def _download_file_http(url: str, dest: Path) -> None:
+	"""Stream a file to dest via .part + atomic rename. Cleans .part on failure."""
+	import urllib.request
+
+	dest.parent.mkdir(parents=True, exist_ok=True)
+	part = dest.with_name(dest.name + ".part")
+	req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; video-helper/1.0)"})
+	try:
+		with urllib.request.urlopen(req, timeout=_MODELSCOPE_CONNECT_TIMEOUT_S) as resp, part.open("wb") as out:
+			while True:
+				chunk = resp.read(1024 * 1024)
+				if not chunk:
+					break
+				out.write(chunk)
+		if part.stat().st_size == 0:
+			raise RuntimeError("empty download")
+		part.replace(dest)
+	except Exception:
+		part.unlink(missing_ok=True)
+		raise
+
+
+def _download_model_from_modelscope(*, model_size: str, model_dir: Path) -> None:
+	"""Download faster-whisper model files from ModelScope.
+
+	Raises on any failure; the caller falls back to Hugging Face endpoints.
+	model.bin is streamed via a .part temp file so an interrupted download never
+	leaves a truncated file that would pass _looks_like_model_dir.
+	"""
+	repo = _MODELSCOPE_REPO_OVERRIDES.get(model_size, f"{_MODELSCOPE_REPO_PREFIX}{model_size}")
+	paths = _modelscope_file_list(repo)
+	needed = [
+		p
+		for p in paths
+		if any(p == s or p.startswith(s) for s in _MODELSCOPE_NEEDED_SUFFIXES)
+	]
+	if not needed:
+		raise RuntimeError(f"ModelScope repo {repo} returned no usable files")
+	model_dir_resolved = model_dir.resolve()
+	for rel in needed:
+		dest = (model_dir / rel).resolve()
+		if not str(dest).startswith(str(model_dir_resolved)):
+			raise RuntimeError("unsafe path in ModelScope file list")
+		url = f"{_MODELSCOPE_ENDPOINT}/models/{repo}/resolve/master/{rel}"
+		logger.info("asr modelscope downloading %s", rel)
+		_download_file_http(url, dest)
+		logger.info("asr modelscope downloaded %s", rel)
+	if not _looks_like_model_dir(model_dir):
+		raise RuntimeError("ModelScope download finished but required files are incomplete")
+
+
 def _download_model_with_auto_endpoint(
 	*,
 	download_model,
@@ -659,14 +868,16 @@ def _download_model_with_auto_endpoint(
 	model_dir: Path,
 	data_dir: Path,
 ) -> dict:
-	"""Download faster-whisper model with automatic HF endpoint fallback.
+	"""Download faster-whisper model with automatic source fallback.
 
-	- Tries endpoints in a deterministic order (official -> mirror)
-	- Retries at most 3 times total (across endpoints)
+	- Tries ModelScope first (most reliable for large model.bin in CN networks)
+	- Falls back to Hugging Face endpoints (official -> mirror) in a deterministic order
+	- Retries at most 3 times total (across HF endpoints)
 	- Uses a stable HF cache directory under DATA_DIR unless operator overrides
 	"""
 	endpoints = _candidate_hf_endpoints()
 	endpoints_tried: list[str] = []
+	sources_tried: list[str] = []
 
 	# Keep HF cache under DATA_DIR to improve resumability and avoid per-user caches
 	# in packaged desktop builds. Respect operator overrides when set.
@@ -678,6 +889,22 @@ def _download_model_with_auto_endpoint(
 		stable_hf_home.mkdir(parents=True, exist_ok=True)
 		cache_updates["HF_HOME"] = str(stable_hf_home)
 
+	# ModelScope first, unless the operator explicitly pinned HF_ENDPOINT.
+	if not _normalize_hf_endpoint(os.environ.get("HF_ENDPOINT")):
+		sources_tried.append("modelscope")
+		try:
+			_download_model_from_modelscope(model_size=model_size, model_dir=model_dir)
+			return {"ok": True, "attempts": 1, "endpointsTried": ["modelscope"], "source": "modelscope"}
+		except Exception as e:
+			err_text = _scrub_error_text(str(e))
+			if len(err_text) > 200:
+				err_text = err_text[:200] + "…"
+			logger.warning(
+				"asr modelscope download failed type=%s msg=%s",
+				type(e).__name__,
+				err_text,
+			)
+
 	last_exc: Exception | None = None
 	for attempt in range(1, _ASR_DOWNLOAD_MAX_ATTEMPTS + 1):
 		endpoint = endpoints[(attempt - 1) % max(1, len(endpoints))] if endpoints else _HF_DEFAULT_ENDPOINT
@@ -686,7 +913,7 @@ def _download_model_with_auto_endpoint(
 		try:
 			with _temp_env(updates):
 				download_model(model_size, output_dir=str(model_dir), cache_dir=None, local_files_only=False)
-			return {"ok": True, "attempts": attempt, "endpointsTried": endpoints_tried}
+			return {"ok": True, "attempts": attempt, "endpointsTried": endpoints_tried, "source": "huggingface"}
 		except Exception as e:
 			last_exc = e
 			transient = _looks_transient_network_error(e)
@@ -722,7 +949,7 @@ def _download_model_with_auto_endpoint(
 			"modelSize": model_size,
 			"attempts": _ASR_DOWNLOAD_MAX_ATTEMPTS,
 			"endpointsTried": endpoints_tried,
-			"hint": "Network to Hugging Face may be unstable; the app automatically tries official and https://hf-mirror.com. You can also set HF_ENDPOINT or configure a proxy/VPN, or prefetch the model in Settings.",
+			"hint": "Network to Hugging Face may be unstable; the app automatically tries ModelScope first, then Hugging Face official and https://hf-mirror.com. You can also set HF_ENDPOINT or configure a proxy/VPN, or prefetch the model in Settings.",
 			"env": _safe_env_hints(),
 		},
 	)
@@ -779,6 +1006,42 @@ def prefetch_faster_whisper_model(*, model_size: str = "base") -> dict:
 		)
 
 
+def delete_faster_whisper_model(*, model_size: str) -> dict:
+	"""Delete a downloaded faster-whisper model directory under DATA_DIR.
+
+	Raises AsrError("model_missing") when the model is not installed.
+	Any process-local cached model instance is dropped so a subsequent run
+	will re-download / re-init from the (now missing) directory instead of
+	reusing a stale in-memory model.
+	"""
+	import shutil
+
+	data_dir = get_data_dir().resolve()
+	model_dir = _model_dir_for_size(data_dir=data_dir, model_size=model_size)
+	model_dir_rel: str | None = None
+	try:
+		model_dir_rel = model_dir.relative_to(data_dir).as_posix()
+	except Exception:
+		model_dir_rel = None
+
+	if not _looks_like_model_dir(model_dir):
+		raise AsrError(
+			"model_missing",
+			"faster-whisper model is not installed",
+			details={"modelSize": model_size, "modelDir": model_dir_rel},
+		)
+
+	target = str(model_dir.resolve())
+	with _MODEL_CACHE_LOCK:
+		for key in list(_MODEL_CACHE.keys()):
+			if len(key) > 1 and str(key[1]) == target:
+				_MODEL_CACHE.pop(key, None)
+				_MODEL_KEY_LOCKS.pop(key, None)
+
+	shutil.rmtree(model_dir, ignore_errors=False)
+	return {"ok": True, "modelSize": model_size, "modelDir": model_dir_rel}
+
+
 def transcribe_with_faster_whisper(
 	*,
 	audio_path: Path,
@@ -790,10 +1053,18 @@ def transcribe_with_faster_whisper(
 	language: str | None = None,
 	beam_size: int | None = None,
 	best_of: int | None = None,
+	segment_mode: str = "auto",
+	segment_seconds: int = 0,
+	pause_seconds: int = 0,
 ) -> AsrResult:
 	"""Transcribe audio via faster-whisper.
 
 	Outputs ms-based segments (startMs/endMs) aligned to the audio timeline.
+
+	segment_mode controls how raw whisper segments are regrouped:
+	- auto:  keep faster-whisper native segmentation
+	- fixed: merge into fixed-length blocks (segment_seconds, default 10s)
+	- pause: split on silences longer than pause_seconds (default 0.5s)
 
 	Raises AsrError with kinds:
 	- dependency_missing
@@ -1040,6 +1311,7 @@ def transcribe_with_faster_whisper(
 			try:
 				transcribe_kwargs: dict = {
 					"vad_filter": bool(use_vad),
+					"initial_prompt": "以下是简体中文。",
 				}
 				if language:
 					transcribe_kwargs["language"] = language
@@ -1052,6 +1324,9 @@ def transcribe_with_faster_whisper(
 					sig = inspect.signature(model.transcribe)
 					params = sig.parameters
 					transcribe_kwargs = {k: v for k, v in transcribe_kwargs.items() if k in params}
+					# Word timestamps power fixed-length re-segmentation at word boundaries.
+					if "word_timestamps" in params:
+						transcribe_kwargs["word_timestamps"] = True
 				except Exception:
 					pass
 
@@ -1078,7 +1353,22 @@ def transcribe_with_faster_whisper(
 							start_ms = last_end_nested
 							if end_ms <= start_ms:
 								continue
-						collected_segments.append(AsrSegment(start_ms=start_ms, end_ms=end_ms, text=text))
+						# Collect word-level timestamps when available so fixed-length
+						# re-segmentation can cut at word boundaries.
+						words: list[AsrWord] | None = None
+						try:
+							raw_words = getattr(seg, "words", None)
+							if raw_words:
+								words = []
+								for w in raw_words:
+									ws = _sec_to_ms(getattr(w, "start", None))
+									we = _sec_to_ms(getattr(w, "end", None))
+									wt = str(getattr(w, "word", "") or "").strip()
+									if we > ws and wt:
+										words.append(AsrWord(start_ms=ws, end_ms=we, text=wt))
+						except Exception:
+							words = None
+						collected_segments.append(AsrSegment(start_ms=start_ms, end_ms=end_ms, text=text, words=words or None))
 						last_end_nested = end_ms
 				except Exception as e:
 					raise AsrError(
@@ -1087,6 +1377,13 @@ def transcribe_with_faster_whisper(
 					)
 
 				if collected_segments:
+					if segment_mode not in {"auto", ""}:
+						collected_segments = _reflow_segments_for_mode(
+							collected_segments,
+							segment_mode=segment_mode,
+							segment_seconds=int(segment_seconds or 0),
+							pause_seconds=int(pause_seconds or 0),
+						)
 					return AsrResult(
 						provider="faster-whisper",
 						language=info_language_nested,

@@ -24,6 +24,12 @@ class AsrActive(Base):
 	model_id: Mapped[str] = mapped_column(String, nullable=False, default="paraformer-v2")
 	local_model_size: Mapped[str] = mapped_column(String, nullable=False, default="base")
 	local_device: Mapped[str] = mapped_column(String, nullable=False, default="auto")
+	# Segment mode for local transcription: auto / fixed / pause
+	segment_mode: Mapped[str] = mapped_column(String, nullable=False, default="auto")
+	# Fixed segment duration in seconds when segment_mode=fixed (0 => default 10s)
+	segment_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+	# Pause threshold in seconds when segment_mode=pause (0 => default 0.5s)
+	pause_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 	fallback_to_local: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 	updated_at_ms: Mapped[int] = mapped_column(Integer, nullable=False)
 

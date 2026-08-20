@@ -1416,10 +1416,10 @@ class PipelineJobProcessor:
                         except Exception:
                             pass
 
-                content_blocks = plan.get("contentBlocks") if isinstance(plan, dict) else None
-                mindmap = plan.get("mindmap") if isinstance(plan, dict) else None
-                if not isinstance(content_blocks, list) or not isinstance(mindmap, dict):
-                    raise ValueError("plan output invalid")
+                    content_blocks = plan.get("contentBlocks") if isinstance(plan, dict) else None
+                    mindmap = plan.get("mindmap") if isinstance(plan, dict) else None
+                    if not isinstance(content_blocks, list) or not isinstance(mindmap, dict):
+                        raise ValueError("plan output invalid")
 
                     # Recoverability anchor: persist a renderable Result snapshot right after plan.
                     # This allows users to inspect LLM output even if later stages fail (e.g., ffmpeg keyframes).
@@ -1497,6 +1497,8 @@ class PipelineJobProcessor:
                     if not isinstance(cached_plan, dict) or not isinstance(cached_plan.get("contentBlocks"), list):
                         raise ValueError("analyze step succeeded but plan cache missing")
                     plan = cached_plan
+                    content_blocks = plan.get("contentBlocks") if isinstance(plan, dict) else None
+                    mindmap = plan.get("mindmap") if isinstance(plan, dict) else None
 
                 # ---- Keyframes (plan-driven) ----
 
