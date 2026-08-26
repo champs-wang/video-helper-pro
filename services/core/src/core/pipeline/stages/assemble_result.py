@@ -25,6 +25,8 @@ def assemble_result(
 	asset_refs: list[dict],
 	schema_version: str = "2026-02-06",
 	pipeline_version: str = "0",
+	analysis_style: str | None = None,
+	analysis_custom_prompt: str | None = None,
 ) -> str:
 	"""Persist a renderable Result and update project's latest_result_id.
 
@@ -51,6 +53,10 @@ def assemble_result(
 	result_id = str(uuid.uuid4())
 
 	note_json: dict = {}
+	if analysis_style:
+		note_json["analysisStyle"] = analysis_style
+	if analysis_custom_prompt:
+		note_json["analysisCustomPrompt"] = analysis_custom_prompt
 
 	row = Result(
 		result_id=result_id,

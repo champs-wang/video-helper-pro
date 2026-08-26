@@ -1,4 +1,4 @@
-#!/usr/bin/env pwsh
+﻿#!/usr/bin/env pwsh
 <#
 .SYNOPSIS
     Video Helper Pro Desktop — 全流程生产打包脚本 (Windows)

@@ -253,8 +253,14 @@ class AppSettingsDTO(BaseModel):
 	obsidianVaultPath: str = ""
 	# Per-step timeout in seconds keyed by PublicStage value.
 	stepTimeouts: dict[str, int] = {}
+	# AI analysis style preset id (balanced/academic/casual/key_points/custom).
+	analysisStyle: str = "balanced"
+	# Custom AI style prompt used when analysisStyle == custom.
+	analysisCustomPrompt: str = ""
 
 
 class PutAppSettingsRequestDTO(BaseModel):
 	obsidianVaultPath: str | None = None
 	stepTimeouts: dict[str, int] | None = None
+	analysisStyle: str | None = None
+	analysisCustomPrompt: str | None = None

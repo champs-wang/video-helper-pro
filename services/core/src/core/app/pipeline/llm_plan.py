@@ -8,6 +8,7 @@ import time
 from typing import Any, Callable
 from pydantic import BaseModel, Field, ValidationError
 
+from core.app.pipeline.analysis_style import style_prefix
 from core.app.pipeline.analyze_provider import AnalyzeError, AnalyzeProvider, llm_provider_for_jobs
 from core.app.pipeline.llm_json_repair import repair_json_with_llm, _read_dump_ref_text, _validation_issue_from_exception
 from core.contracts.error_codes import ErrorCode
@@ -1242,6 +1243,8 @@ def generate_plan(
 	transcript: dict,
 	summaries: list[dict] | None = None,
 	output_language: str | None = None,
+	analysis_style: str | None = None,
+	custom_prompt: str | None = None,
 	provider: AnalyzeProvider | None = None,
 	llm_transport: object | None = None,
 	cached_content_blocks: list[dict] | None = None,
@@ -1300,6 +1303,8 @@ def generate_plan(
 			transcript=transcript,
 			summaries=summaries,
 			output_language=output_language,
+			analysis_style=analysis_style,
+			custom_prompt=custom_prompt,
 		)
 		if not isinstance(req_blocks.get("messages"), list):
 			raise AnalyzeError(
@@ -1358,6 +1363,8 @@ def generate_plan(
 		summaries=summaries,
 		output_language=output_language,
 		schema_version=schema_version,
+		analysis_style=analysis_style,
+		custom_prompt=custom_prompt,
 	)
 	if not isinstance(req_mindmap.get("messages"), list):
 		raise AnalyzeError(
@@ -1449,6 +1456,8 @@ def build_plan_content_blocks_request(
     transcript: dict,
     summaries: list[dict] | None = None,
     output_language: str | None = None,
+    analysis_style: str | None = None,
+    custom_prompt: str | None = None,
 ) -> dict:
     ctx = _build_plan_input_context(
         transcript=transcript,
@@ -1500,6 +1509,7 @@ def build_plan_content_blocks_request(
         + hl_schema
         + "Constraints: contentBlocks idx contiguous from 0; no overlapping blocks; per-block highlights idx contiguous from 0; highlight ranges within block."
         + lang_hint
+        + style_prefix(analysis_style, custom_prompt)
     )
 
     user_payload: dict = {
@@ -1531,6 +1541,8 @@ def build_plan_mindmap_request(
     summaries: list[dict] | None = None,
     output_language: str | None = None,
     schema_version: str = "2026-02-06",
+    analysis_style: str | None = None,
+    custom_prompt: str | None = None,
 ) -> dict:
     ctx = _build_plan_input_context(
         transcript=transcript,
@@ -1606,6 +1618,7 @@ def build_plan_mindmap_request(
             + "]. "
         )
         + lang_hint
+        + style_prefix(analysis_style, custom_prompt)
     )
 
     user_payload: dict = {
@@ -1635,6 +1648,8 @@ def build_plan_request(
     transcript: dict,
     summaries: list[dict] | None = None,
     output_language: str | None = None,
+    analysis_style: str | None = None,
+    custom_prompt: str | None = None,
 ) -> dict:
     """Build the LLM request payload for the plan stage.
 
@@ -1697,6 +1712,7 @@ def build_plan_request(
         "Topology: root->topics->details (DAG). root has no incoming edges. "
         "Constraints: contentBlocks idx contiguous from 0; no overlapping blocks; per-block highlights idx contiguous from 0; highlight ranges within block."
         + lang_hint
+        + style_prefix(analysis_style, custom_prompt)
     )
 
     user_payload: dict = {
@@ -1720,3 +1736,156 @@ def build_plan_request(
         "system": system,
         "userPayload": user_payload,
     }
+
+
+def backfill_highlight_timestamps(
+    content_blocks: list[dict],
+    transcript: dict | None,
+) -> list[dict]:
+    """Backfill missing/zero/suspicious highlight timestamps from the transcript.
+
+    Local LLMs (e.g. Ollama) frequently return highlights with startMs=0,
+    omit the field entirely, or fabricate tiny intervals (e.g. 430->431 ms)
+    that make every exported MD timestamp render as 00:00 or a nonsensical
+    1ms span. This function matches highlight text against transcript
+    segments (normalized fuzzy match) and rewrites startMs/endMs with the
+    real segment times. Blocks whose startMs is 0 are aligned to the earliest
+    backfilled highlight of that block. Idempotent: highlights with a
+    trustworthy positive startMs and a plausible endMs (>= 500ms span) are
+    left untouched.
+    """
+    if not isinstance(content_blocks, list):
+        return content_blocks
+
+    segments = transcript.get("segments") if isinstance(transcript, dict) else None
+    seg_dicts = [s for s in segments if isinstance(s, dict)] if isinstance(segments, list) else []
+    if not seg_dicts:
+        return content_blocks
+
+    def _norm(text: str) -> str:
+        import re as _re
+
+        return _re.sub(r"[\s\W_]+", "", (text or "")).lower()
+
+    def _ngrams(text: str, n: int = 4) -> set[str]:
+        if len(text) < n:
+            return {text} if text else set()
+        return {text[i : i + n] for i in range(len(text) - n + 1)}
+
+    def _strip_label(text: str) -> str:
+        # LLM highlights often prefix a label ("申请条件：..."), which never
+        # appears in the raw transcript; drop it before matching.
+        import re as _re
+
+        return _re.sub(r"^[\u4e00-\u9fa5]{2,8}[:：]", "", text)
+
+    seg_norms: list[tuple[str, int, int | None, set[str]]] = []
+    for s in seg_dicts:
+        seg_text = _norm(s.get("text") or "")
+        if not seg_text:
+            continue
+        start = s.get("startMs", s.get("start"))
+        if not isinstance(start, int) or start < 0:
+            continue
+        end = s.get("endMs", s.get("end"))
+        seg_norms.append(
+            (
+                seg_text,
+                int(start),
+                int(end) if isinstance(end, int) and end > start else None,
+                _ngrams(seg_text),
+            )
+        )
+
+    if not seg_norms:
+        return content_blocks
+
+    def _match_start(hl_text: str) -> tuple[int, int | None] | None:
+        # Strip a leading label ("申请条件：...") BEFORE normalization, because
+        # normalization removes the colon and the label can no longer be split.
+        stripped = _strip_label(hl_text or "")
+        hl_norm = _norm(stripped)
+        if not hl_norm:
+            return None
+        # 1) segment contains the (LLM-kept) highlight phrasing
+        for seg_text, start, end, _g in seg_norms:
+            if len(hl_norm) >= 4 and hl_norm in seg_text:
+                return start, end
+        # 2) highlight is a summary containing a full segment
+        for seg_text, start, end, _g in seg_norms:
+            if len(seg_text) >= 4 and seg_text in hl_norm:
+                return start, end
+        # 3) leading window fallback (LLM paraphrased the rest)
+        window = hl_norm[:10]
+        if len(window) >= 4:
+            for seg_text, start, end, _g in seg_norms:
+                if window in seg_text:
+                    return start, end
+        # 4) n-gram overlap fallback (tolerates ASR typos & paraphrasing)
+        hl_grams = _ngrams(hl_norm)
+        if hl_grams:
+            best: tuple[int, int | None] | None = None
+            best_score = 0.0
+            for _seg_text, start, end, seg_grams in seg_norms:
+                if not seg_grams:
+                    continue
+                overlap = len(hl_grams & seg_grams)
+                score = overlap / max(1, len(hl_grams))
+                if score > best_score:
+                    best_score = score
+                    best = (start, end)
+            if best is not None and best_score >= 0.2:
+                return best
+        # 5) multi-segment span: LLM highlights often summarize across several
+        #    transcript sentences; anchor each 3-gram of the highlight and take
+        #    the widest matched span (bounded to avoid wild guesses).
+        matched: list[tuple[int, int | None]] = []
+        for i in range(max(0, len(hl_norm) - 2)):
+            gram = hl_norm[i : i + 3]
+            if len(gram) < 3:
+                continue
+            for seg_text, start, end, _g in seg_norms:
+                if gram in seg_text:
+                    matched.append((start, end))
+                    break
+        if matched:
+            start0 = min(s for s, _e in matched)
+            end1 = max((e for _s, e in matched if e is not None), default=None)
+            if end1 is not None and 0 <= end1 - start0 <= 90000:
+                return start0, end1
+        return None
+
+    for block in content_blocks:
+        if not isinstance(block, dict):
+            continue
+        items = block.get("highlights") or block.get("items") or []
+        if not isinstance(items, list):
+            continue
+        block_filled: list[int] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            start = item.get("startMs")
+            end = item.get("endMs")
+            has_real_end = isinstance(end, int) and end > 0
+            # Trustworthy: positive start and a plausible duration span.
+            if (
+                isinstance(start, int)
+                and start > 0
+                and (not has_real_end or (end - start) >= 500)
+            ):
+                continue
+            text = item.get("text") or item.get("caption") or ""
+            matched = _match_start(text)
+            if matched is None:
+                continue
+            real_start, real_end = matched
+            item["startMs"] = int(real_start)
+            if real_end is not None:
+                item["endMs"] = int(real_end)
+            block_filled.append(int(real_start))
+        if block_filled:
+            b_start = block.get("startMs")
+            if not (isinstance(b_start, int) and b_start > 0):
+                block["startMs"] = min(block_filled)
+    return content_blocks

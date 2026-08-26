@@ -1707,14 +1707,17 @@ def retry_job(jobId: str, request: Request, session: Session = Depends(get_db_se
 
 
 def _reset_steps_for_rerun(job: Job, target: PublicStage) -> dict:
-	"""Reset the target step (and only the target step) to pending.
+	"""Reset the target step (and its downstream steps) to pending.
 
-	Single-step rerun semantics: only the requested step is re-queued so the
-	worker re-runs exactly that step; upstream AND downstream steps that
-	already succeeded are left untouched and their artifacts stay valid.
+	Single-step rerun semantics: only the requested step (and everything after
+	it) is re-queued so the worker re-runs exactly that step; upstream steps
+	that already succeeded are left untouched and their artifacts stay valid.
 
 	Ingest is the exception: re-importing the media changes the source video,
-	so the whole downstream pipeline must be rebuilt.
+	so the whole downstream pipeline must be rebuilt. Analyze is the second
+	exception: re-generation emits new highlight timestamps, so the keyframes
+	extracted for the old plan are no longer reusable (and the new plan's
+	keyframes lack assetId until extract_keyframes runs).
 
 	Attempt is preserved here; _step_begin() increments it when the worker
 	actually starts processing the step.
@@ -1730,8 +1733,11 @@ def _reset_steps_for_rerun(job: Job, target: PublicStage) -> dict:
 		cur = dict(cur) if isinstance(cur, dict) else {}
 		idx = order.index(st)
 		# Ingest re-import rebuilds the whole pipeline (media changed).
-		# Any other step reruns only itself, keeping downstream artifacts.
-		if target.value == "ingest":
+		# Analyze re-generation emits new highlight timestamps, so the keyframes
+		# extracted for the old plan are no longer reusable (and the new plan's
+		# keyframes lack assetId until extract_keyframes runs) — reset analyze
+		# plus its downstream steps.
+		if target.value in {"ingest", "analyze"}:
 			reset = idx >= target_idx
 		else:
 			reset = idx == target_idx

@@ -155,7 +155,22 @@
       "secondsUnit": "秒",
       "downloading": "下载中…",
       "saveLocalActive": "保存本地设置"
-    }
+    },
+    "analysisStyleTitle": "AI 分析风格",
+    "analysisStyleHint": "自定义智能分析的输出风格，影响笔记、要点与思维导图的措辞。",
+    "styleBalanced": "均衡",
+    "styleBalancedDesc": "清晰、结构化的通用学习笔记（默认）",
+    "styleAcademic": "学术风",
+    "styleAcademicDesc": "严谨术语与结构化表述，适合学术研究",
+    "styleCasual": "口语风",
+    "styleCasualDesc": "日常语言与类比，适合快速入门理解",
+    "styleKeyPoints": "重点提取",
+    "styleKeyPointsDesc": "突出核心要点，笔记精简易扫读",
+    "styleCustom": "自定义",
+    "styleCustomDesc": "写入你自己的提示词，让 AI 参考你的例子风格总结",
+    "styleCustomPromptLabel": "自定义提示词",
+    "styleCustomPromptPlaceholder": "例如：请参考以下风格进行总结：使用简洁的要点式表达，每个要点不超过 20 字，先给结论再给依据……",
+    "styleCustomPromptHint": "选择“自定义”后，AI 分析将优先参考你写的提示词风格进行总结。"
   },
   "Projects": {
     "title": "我的项目",

@@ -155,7 +155,22 @@
       "secondsUnit": "s",
       "downloading": "Downloading…",
       "saveLocalActive": "Save local settings"
-    }
+    },
+    "analysisStyleTitle": "AI Analysis Style",
+    "analysisStyleHint": "Customize the tone of AI analysis. Affects notes, highlights and the mindmap.",
+    "styleBalanced": "Balanced",
+    "styleBalancedDesc": "Clear, well-structured learning notes (default)",
+    "styleAcademic": "Academic",
+    "styleAcademicDesc": "Precise terminology and rigorous structure for scholarly study",
+    "styleCasual": "Casual",
+    "styleCasualDesc": "Everyday language and analogies for quick understanding",
+    "styleKeyPoints": "Key Points",
+    "styleKeyPointsDesc": "Prioritize core takeaways; concise and scannable",
+    "styleCustom": "Custom",
+    "styleCustomDesc": "Write your own prompt so AI follows your example style",
+    "styleCustomPromptLabel": "Custom Prompt",
+    "styleCustomPromptPlaceholder": "e.g. Summarize in concise bullet points, each under 20 characters, conclusion first then reasoning...",
+    "styleCustomPromptHint": "When Custom is selected, AI analysis will follow your written prompt style."
   },
   "Projects": {
     "title": "My Projects",

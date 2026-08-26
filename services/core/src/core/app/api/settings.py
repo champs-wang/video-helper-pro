@@ -16,6 +16,7 @@ from core.contracts.stages import DEFAULT_STEP_TIMEOUTS_S, PublicStage
 from core.llm.catalog import list_llm_catalog_providers, LLMCatalogProvider
 from core.llm.catalog import find_provider
 from core.llm.catalog import resolve_runtime_model_name
+from core.app.pipeline.analysis_style import DEFAULT_STYLE, normalize_style
 from core.db.repositories.app_settings import get_app_setting, upsert_app_setting
 from core.db.repositories.llm_settings import (
 	get_llm_provider_secret_meta,
@@ -1755,7 +1756,14 @@ def _read_step_timeouts(session: Session) -> dict[str, int]:
 @router.get("/settings/app", response_model=AppSettingsDTO)
 def get_app_settings_api(request: Request, session: Session = Depends(get_db_session)):
     obsidian = get_app_setting(session, "obsidian_vault_path") or ""
-    return AppSettingsDTO(obsidianVaultPath=obsidian, stepTimeouts=_read_step_timeouts(session))
+    analysis_style = normalize_style(get_app_setting(session, "analysis_style"))
+    custom_prompt = get_app_setting(session, "analysis_custom_prompt") or ""
+    return AppSettingsDTO(
+        obsidianVaultPath=obsidian,
+        stepTimeouts=_read_step_timeouts(session),
+        analysisStyle=analysis_style,
+        analysisCustomPrompt=custom_prompt,
+    )
 
 
 @router.put("/settings/app", response_model=OkDTO)
@@ -1779,5 +1787,9 @@ def put_app_settings_api(
             if str(k) in known:
                 cleaned[str(k)] = num
         upsert_app_setting(session, _STEP_TIMEOUTS_KEY, json.dumps(cleaned, ensure_ascii=False), now_ms)
+    if body.analysisStyle is not None:
+        upsert_app_setting(session, "analysis_style", normalize_style(body.analysisStyle), now_ms)
+    if body.analysisCustomPrompt is not None:
+        upsert_app_setting(session, "analysis_custom_prompt", body.analysisCustomPrompt.strip(), now_ms)
     session.commit()
     return OkDTO(ok=True)

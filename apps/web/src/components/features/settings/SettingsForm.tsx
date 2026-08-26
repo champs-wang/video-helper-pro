@@ -858,6 +858,123 @@ const STEP_TIMEOUT_STAGES: { stage: string; labelKey: string; defaultS: number }
     { stage: "assemble_result", labelKey: "assembleResult", defaultS: 300 },
 ];
 
+const ANALYSIS_STYLES = ["balanced", "academic", "casual", "key_points", "custom"] as const;
+
+// Convert style id to PascalCase i18n key suffix: key_points -> KeyPoints
+const styleI18nSuffix = (style: string) => style.replace(/(^|_)(\w)/g, (_, __, c) => c.toUpperCase());
+
+function AnalysisStyleSection() {
+    const t = useTranslations("Settings");
+    const { data: appSettings } = useAppSettings();
+    const updateApp = useUpdateAppSettings();
+    const current = appSettings?.analysisStyle ?? "balanced";
+    const [selected, setSelected] = useState(current);
+    const [customPrompt, setCustomPrompt] = useState(appSettings?.analysisCustomPrompt ?? "");
+    const [saved, setSaved] = useState(false);
+
+    useEffect(() => {
+        setSelected(appSettings?.analysisStyle ?? "balanced");
+        setCustomPrompt(appSettings?.analysisCustomPrompt ?? "");
+        setSaved(false);
+    }, [appSettings]);
+
+    const handleSave = async () => {
+        try {
+            await updateApp.mutateAsync({
+                analysisStyle: selected,
+                ...(selected === "custom" ? { analysisCustomPrompt: customPrompt } : {}),
+            });
+            setSaved(true);
+            setTimeout(() => setSaved(false), 3000);
+        } catch {
+            // error shown by mutation state
+        }
+    };
+
+    return (
+        <div className="bg-white rounded-2xl border border-stone-200 shadow-sm overflow-hidden">
+            <div className="p-6 xl:p-8">
+                <h3 className="text-sm xl:text-lg font-semibold text-stone-500 uppercase tracking-wider mb-5 xl:mb-6">
+                    {t("analysisStyleTitle")}
+                </h3>
+                <p className="text-xs xl:text-sm text-stone-500 mb-5">{t("analysisStyleHint")}</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {ANALYSIS_STYLES.map((style) => (
+                        <label
+                            key={style}
+                            className={`flex items-start gap-3 p-4 border rounded-xl cursor-pointer transition-colors ${
+                                selected === style
+                                    ? "border-blue-500 bg-blue-50"
+                                    : "border-stone-200 hover:border-stone-300"
+                            }`}
+                        >
+                            <input
+                                type="radio"
+                                name="analysisStyle"
+                                value={style}
+                                checked={selected === style}
+                                onChange={() => {
+                                    setSelected(style);
+                                    setSaved(false);
+                                }}
+                                className="mt-1"
+                            />
+                            <span className="min-w-0">
+                                <span className="block text-sm font-medium text-stone-800">
+                                    {t(`style${styleI18nSuffix(style)}`)}
+                                </span>
+                                <span className="block text-xs text-stone-500 mt-0.5 leading-relaxed">
+                                    {t(`style${styleI18nSuffix(style)}Desc`)}
+                                </span>
+                            </span>
+                        </label>
+                    ))}
+                </div>
+
+                {selected === "custom" ? (
+                    <div className="mt-4">
+                        <label htmlFor="analysisCustomPrompt" className="block text-sm font-medium text-stone-700 mb-2">
+                            {t("styleCustomPromptLabel")}
+                        </label>
+                        <textarea
+                            id="analysisCustomPrompt"
+                            value={customPrompt}
+                            onChange={(e) => {
+                                setCustomPrompt(e.target.value);
+                                setSaved(false);
+                            }}
+                            rows={6}
+                            placeholder={t("styleCustomPromptPlaceholder")}
+                            className="w-full p-3 border border-stone-300 rounded-xl text-sm text-stone-800 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y"
+                        />
+                        <p className="text-xs text-stone-500 mt-1.5">{t("styleCustomPromptHint")}</p>
+                    </div>
+                ) : null}
+
+                <div className="mt-5 flex items-center gap-3">
+                    <button
+                        type="button"
+                        onClick={handleSave}
+                        disabled={selected === current || updateApp.isPending}
+                        className="px-5 py-2.5 bg-blue-600 text-white text-sm font-medium rounded-xl hover:bg-blue-700 disabled:bg-stone-300 disabled:cursor-not-allowed transition-colors shadow-sm"
+                    >
+                        {updateApp.isPending ? t("saving") : t("save")}
+                    </button>
+                    {saved ? (
+                        <span className="text-sm text-emerald-600 font-medium">{t("saved")}</span>
+                    ) : null}
+                    {updateApp.isError ? (
+                        <span className="text-sm text-red-600">
+                            {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
+                            {t("saveFailed", { error: (updateApp.error as any)?.message || "" })}
+                        </span>
+                    ) : null}
+                </div>
+            </div>
+        </div>
+    );
+}
+
 function StepTimeoutSection() {
     const t = useTranslations("Settings");
     const tResults = useTranslations("Results.progress.stages");
@@ -1260,6 +1377,8 @@ export function SettingsForm() {
             </div>
 
             <PlatformCookiesSection />
+
+            <AnalysisStyleSection />
 
             <StepTimeoutSection />
         </div>

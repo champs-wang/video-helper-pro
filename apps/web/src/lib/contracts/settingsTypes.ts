@@ -30,9 +30,13 @@ export type UpdateSettingsRequest = {
 export type AppSettings = {
     obsidianVaultPath: string;
     stepTimeouts?: Record<string, number>;
+    analysisStyle?: string;
+    analysisCustomPrompt?: string;
 };
 
 export type UpdateAppSettingsRequest = {
     obsidianVaultPath?: string | null;
     stepTimeouts?: Record<string, number> | null;
+    analysisStyle?: string | null;
+    analysisCustomPrompt?: string | null;
 };

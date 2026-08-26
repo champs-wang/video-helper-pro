@@ -11,7 +11,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from core.asr.runtime import asr_runtime_for_jobs
+from core.app.pipeline.llm_plan import backfill_highlight_timestamps
 from core.db.models.asset import Asset
+from core.db.models.job import Job
 from core.db.models.project import Project
 from core.db.repositories.app_settings import get_app_setting
 from core.db.repositories.results import get_result_by_id
@@ -246,6 +248,54 @@ def _timestamp_cell(
     return f"`{display}`"
 
 
+def _load_job_transcript(session: Session, project_id: str) -> dict | None:
+    """Return the most recent transcript for a project (best-effort).
+
+    Old results predate timestamp backfilling, so exporting those notes
+    needs the transcript to repair startMs/endMs on the fly.
+    """
+    try:
+        jobs = (
+            session.query(Job)
+            .filter(Job.project_id == project_id)
+            .order_by(Job.updated_at_ms.desc())
+            .all()
+        )
+    except Exception:
+        return None
+    for job in jobs:
+        transcript = getattr(job, "transcript", None)
+        if isinstance(transcript, dict) and transcript.get("segments"):
+            return transcript
+    return None
+
+
+def _style_fallback(note_json: dict, session: Session) -> dict:
+    """Merge current analysis style into note_json when the result lacks it.
+
+    Results generated before the analysis-style feature (or without a stored
+    style) still deserve a style line in the exported MD; use the current
+    app-level setting as a best-effort fallback.
+    """
+    if not isinstance(note_json, dict):
+        note_json = {}
+    if not note_json.get("analysisStyle"):
+        try:
+            style = get_app_setting(session, "analysis_style")
+        except Exception:
+            style = None
+        if style:
+            note_json["analysisStyle"] = style
+    if not note_json.get("analysisCustomPrompt"):
+        try:
+            custom = get_app_setting(session, "analysis_custom_prompt")
+        except Exception:
+            custom = None
+        if custom:
+            note_json["analysisCustomPrompt"] = custom
+    return note_json
+
+
 def export_to_obsidian(
     session: Session,
     result_id: str,
@@ -274,6 +324,7 @@ def export_to_obsidian(
 
     # Parse note + mindmap JSON
     note_json: dict = _as_json_obj(result.note_json)
+    note_json = _style_fallback(note_json, session)
     mindmap_json: dict = _as_json_obj(result.mindmap)
 
     # Build markdown content
@@ -284,6 +335,8 @@ def export_to_obsidian(
     if source_url:
         lines.append(f"> Source: {source_url}")
         lines.append("")
+
+    lines.extend(_analysis_style_line(note_json))
 
     # Resolve the local source video (if any) so the note can embed Obsidian
     # media links with jump-to-time timestamps; degrades gracefully when the
@@ -316,6 +369,9 @@ def export_to_obsidian(
 
     # Highlights / keyframes with timestamps from content_blocks
     content_blocks = _as_json_list(result.content_blocks)
+    transcript = _load_job_transcript(session, result.project_id)
+    if transcript is not None:
+        content_blocks = backfill_highlight_timestamps(content_blocks, transcript)
 
     highlights_section = _build_highlights_section(content_blocks, video_target=video_target)
     if highlights_section:
@@ -521,11 +577,16 @@ def write_stage_artifacts(
         content_blocks = plan.get("contentBlocks") if isinstance(plan.get("contentBlocks"), list) else []
         mindmap = plan.get("mindmap") if isinstance(plan.get("mindmap"), dict) else {}
 
+        # The intermediate plan export runs before assemble_result persists the
+        # result row; carry the current analysis style into the markdown so the
+        # summary file always shows the style line.
+        note_json = _style_fallback({}, session)
+
         summary_file = project_dir / f"{sane}-summary.md"
         summary_file.write_text(
             _build_summary_markdown(
                 result=SimpleNamespace(
-                    note_json={},
+                    note_json=note_json,
                     mindmap=mindmap,
                     content_blocks=content_blocks,
                 ),
@@ -533,6 +594,7 @@ def write_stage_artifacts(
                 source_url=source_url,
                 video_target=None,
                 job=job,
+                session=session,
             ),
             encoding="utf-8",
         )
@@ -636,6 +698,7 @@ def auto_export_analysis_to_obsidian(
             source_url=source_url,
             video_target=video_target,
             job=job,
+            session=session,
         ),
         encoding="utf-8",
     )
@@ -814,6 +877,33 @@ def _build_transcript_markdown(
     return "\n".join(lines)
 
 
+_ANALYSIS_STYLE_LABELS = {
+    "balanced": "均衡",
+    "academic": "学术风",
+    "casual": "口语风",
+    "key_points": "重点提取",
+    "custom": "自定义",
+}
+
+
+def _analysis_style_line(note_json: dict) -> list[str]:
+    """Markdown lines annotating the AI analysis style used by the pipeline.
+
+    Returns an empty list when the result carries no style record (e.g. old
+    results created before the style feature), so exports degrade gracefully.
+    """
+    style = str((note_json or {}).get("analysisStyle") or "").strip()
+    if not style:
+        return []
+    label = _ANALYSIS_STYLE_LABELS.get(style, style)
+    line = f"> 分析风格: {label}"
+    if style == "custom":
+        custom = (note_json or {}).get("analysisCustomPrompt")
+        if isinstance(custom, str) and custom.strip():
+            line += f"（{custom.strip()}）"
+    return [line, ""]
+
+
 def _build_summary_markdown(
     *,
     result,
@@ -821,6 +911,7 @@ def _build_summary_markdown(
     source_url: str,
     video_target: str | None = None,
     job=None,
+    session: Session | None = None,
 ) -> str:
     """Markdown for the AI summary (note + mindmap + highlights).
 
@@ -843,8 +934,15 @@ def _build_summary_markdown(
         lines.append("")
 
     note_json = _as_json_obj(result.note_json)
+    if session is not None:
+        note_json = _style_fallback(note_json, session)
+    lines.extend(_analysis_style_line(note_json))
     mindmap_json = _as_json_obj(result.mindmap)
     content_blocks = _as_json_list(result.content_blocks)
+    if job is not None:
+        transcript = getattr(job, "transcript", None)
+        if isinstance(transcript, dict):
+            content_blocks = backfill_highlight_timestamps(content_blocks, transcript)
 
     note_text = note_json.get("text") or note_json.get("content") or ""
     if note_text:
@@ -1142,17 +1240,18 @@ def _build_mindmap_canvas(mindmap, content_blocks=None, video_target=None) -> st
 
     canvas_edges: list[dict] = []
     for ed in edge_defs:
-        edge: dict = {
-            "id": ed["id"],
-            "fromNode": ed["from"],
-            "fromSide": "right",
-            "toNode": ed["to"],
-            "toSide": "left",
-            "color": "#ff0000",
-        }
-        if ed["label"]:
-            edge["label"] = ed["label"]
-        canvas_edges.append(edge)
+        # Node text already carries the same title (plus a timestamp link), so
+        # emitting an edge label would duplicate it on the connector line.
+        canvas_edges.append(
+            {
+                "id": ed["id"],
+                "fromNode": ed["from"],
+                "fromSide": "right",
+                "toNode": ed["to"],
+                "toSide": "left",
+                "color": "#ff0000",
+            }
+        )
 
     return json.dumps(
         {"nodes": canvas_nodes, "edges": canvas_edges}, ensure_ascii=False, indent=2

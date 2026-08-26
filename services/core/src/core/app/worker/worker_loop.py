@@ -21,7 +21,7 @@ from core.app.logs.pipeline_timings import append_pipeline_timing, time_pipeline
 from core.app.pipeline.analyze_provider import AnalyzeError
 from core.app.pipeline.keyframes import extract_keyframes_at_times, map_keyframes_error
 from core.app.pipeline.chunk_summaries import ensure_chunk_summaries, estimate_duration_ms, should_use_long_video_path
-from core.app.pipeline.llm_plan import generate_plan, validate_plan
+from core.app.pipeline.llm_plan import backfill_highlight_timestamps, generate_plan, validate_plan
 from core.app.pipeline.llm_usage_context import clear_llm_usage_context, set_llm_usage_context
 from core.app.pipeline.keyframe_verify import (
     VerifyPassState,
@@ -35,6 +35,7 @@ from core.app.pipeline.transcribe_real import download_project_media, map_transc
 from core.asr.runtime import asr_runtime_for_jobs
 from core.contracts.error_codes import ErrorCode
 from core.contracts.stages import DEFAULT_STEP_TIMEOUTS_S, PUBLIC_STAGES_ORDER
+from core.app.pipeline.analysis_style import normalize_style
 from core.db.session import get_sessionmaker
 from core.db.session import get_data_dir
 from core.pipeline.stages.assemble_result import AssembleResultError, assemble_result
@@ -648,6 +649,95 @@ def _collect_plan_asset_refs(plan: dict) -> list[dict]:
                 seen.add(kf_single["assetId"])
                 refs.append({"assetId": kf_single["assetId"], "kind": "image"})
     return refs
+
+
+def _backfill_keyframe_assets_from_db(*, session: Session, project_id: str, content_blocks: list) -> int:
+    """Best-effort: fill missing assetId/contentUrl on plan keyframes from
+    existing screenshot assets (same project + timeMs). Keyframes that still
+    have no asset after the lookup are dropped so ResultDTO validation cannot
+    fail with assetId=None (which previously made /results/latest return 500
+    and the results page flicker between progress/result views).
+
+    Returns the number of keyframes dropped.
+    """
+    if not isinstance(content_blocks, list):
+        return 0
+    need_times: set[int] = set()
+    for b in content_blocks:
+        if not isinstance(b, dict):
+            continue
+        hls = b.get("highlights")
+        if not isinstance(hls, list):
+            continue
+        for h in hls:
+            if not isinstance(h, dict):
+                continue
+            for kf in h.get("keyframes") if isinstance(h.get("keyframes"), list) else []:
+                if isinstance(kf, dict) and not (isinstance(kf.get("assetId"), str) and kf["assetId"]):
+                    if isinstance(kf.get("timeMs"), int):
+                        need_times.add(int(kf["timeMs"]))
+            kf_single = h.get("keyframe")
+            if isinstance(kf_single, dict) and not (isinstance(kf_single.get("assetId"), str) and kf_single["assetId"]):
+                if isinstance(kf_single.get("timeMs"), int):
+                    need_times.add(int(kf_single["timeMs"]))
+    if not need_times:
+        return 0
+    by_time: dict[int, str] = {}
+    try:
+        rows = (
+            session.query(Asset)
+            .filter(Asset.project_id == project_id)
+            .filter(Asset.kind == "screenshot")
+            .filter(Asset.time_ms.in_(list(need_times)))
+            .all()
+        )
+        for a in rows:
+            if isinstance(a.time_ms, int) and isinstance(a.asset_id, str) and a.asset_id:
+                by_time.setdefault(int(a.time_ms), a.asset_id)
+    except Exception:
+        return 0
+    dropped = 0
+    for b in content_blocks:
+        if not isinstance(b, dict):
+            continue
+        hls = b.get("highlights")
+        if not isinstance(hls, list):
+            continue
+        for h in hls:
+            if not isinstance(h, dict):
+                continue
+            kfs = h.get("keyframes")
+            if isinstance(kfs, list):
+                kept: list[dict] = []
+                for kf in kfs:
+                    if not isinstance(kf, dict):
+                        continue
+                    if not (isinstance(kf.get("assetId"), str) and kf["assetId"]):
+                        tm = kf.get("timeMs")
+                        asset_id = by_time.get(int(tm)) if isinstance(tm, int) else None
+                        if isinstance(asset_id, str) and asset_id:
+                            kf["assetId"] = asset_id
+                            kf["contentUrl"] = f"/api/v1/assets/{asset_id}/content"
+                            kept.append(kf)
+                            continue
+                        dropped += 1
+                        continue
+                    kept.append(kf)
+                h["keyframes"] = kept
+                if kept:
+                    h["keyframe"] = dict(kept[0])
+                else:
+                    h.pop("keyframe", None)
+            else:
+                kf_single = h.get("keyframe")
+                if isinstance(kf_single, dict) and not (isinstance(kf_single.get("assetId"), str) and kf_single["assetId"]):
+                    tm = kf_single.get("timeMs")
+                    asset_id = by_time.get(int(tm)) if isinstance(tm, int) else None
+                    if isinstance(asset_id, str) and asset_id:
+                        kf_single["assetId"] = asset_id
+                        kf_single["contentUrl"] = f"/api/v1/assets/{asset_id}/content"
+                        h["keyframe"] = kf_single
+    return dropped
 
 
 def _log(*, job_id: str, project_id: str, stage: str, level: str, message: str) -> None:
@@ -1295,6 +1385,8 @@ class PipelineJobProcessor:
                                     transcript=transcript,
                                     summaries=summaries_in,
                                     output_language=getattr(job, "output_language", None),
+                                    analysis_style=normalize_style(get_app_setting(session, "analysis_style")),
+                                    custom_prompt=get_app_setting(session, "analysis_custom_prompt"),
                                     cached_content_blocks=cached_blocks,
                                     on_content_blocks_ready=_persist_partial_content_blocks,
                                     on_mindmap_ready=lambda payload: _persist_plan_artifacts(project_id=job.project_id, job_id=job.job_id, payload=payload, chain_type=chain_type),
@@ -1330,6 +1422,8 @@ class PipelineJobProcessor:
                                     transcript=transcript,
                                     transcript_meta=job.transcript_meta,
                                     output_language=getattr(job, "output_language", None),
+                                    analysis_style=normalize_style(get_app_setting(session, "analysis_style")),
+                                    custom_prompt=get_app_setting(session, "analysis_custom_prompt"),
                                     duration_ms=duration_ms,
                                 )
                                 _step_check_timeout(session=session, job=job, stage="analyze")
@@ -1421,6 +1515,20 @@ class PipelineJobProcessor:
                     if not isinstance(content_blocks, list) or not isinstance(mindmap, dict):
                         raise ValueError("plan output invalid")
 
+                    # Backfill missing/zero highlight timestamps from the transcript
+                    # (local LLMs often emit startMs=0, breaking MD/video jump links).
+                    # Runs before snapshot/final persist so stored results carry real times.
+                    try:
+                        content_blocks = backfill_highlight_timestamps(content_blocks, job.transcript or {})
+                    except Exception as _bf_exc:
+                        _log(
+                            job_id=job.job_id,
+                            project_id=job.project_id,
+                            stage=job.stage,
+                            level="warning",
+                            message=f"highlight timestamp backfill failed: {_bf_exc}",
+                        )
+
                     # Recoverability anchor: persist a renderable Result snapshot right after plan.
                     # This allows users to inspect LLM output even if later stages fail (e.g., ffmpeg keyframes).
                     try:
@@ -1438,6 +1546,8 @@ class PipelineJobProcessor:
                                     asset_refs=snapshot_asset_refs,
                                     schema_version=plan.get("schemaVersion") if isinstance(plan.get("schemaVersion"), str) else "2026-02-06",
                                     pipeline_version=os.environ.get("PIPELINE_VERSION") or "0",
+                                    analysis_style=normalize_style(get_app_setting(session, "analysis_style")),
+                                    analysis_custom_prompt=get_app_setting(session, "analysis_custom_prompt"),
                                 )
                         _log(
                             job_id=job.job_id,
@@ -1499,6 +1609,16 @@ class PipelineJobProcessor:
                     plan = cached_plan
                     content_blocks = plan.get("contentBlocks") if isinstance(plan, dict) else None
                     mindmap = plan.get("mindmap") if isinstance(plan, dict) else None
+                    try:
+                        content_blocks = backfill_highlight_timestamps(content_blocks, job.transcript or {})
+                    except Exception as _bf_exc2:
+                        _log(
+                            job_id=job.job_id,
+                            project_id=job.project_id,
+                            stage=job.stage,
+                            level="warning",
+                            message=f"highlight timestamp backfill failed: {_bf_exc2}",
+                        )
 
                 # ---- Keyframes (plan-driven) ----
 
@@ -1750,11 +1870,52 @@ class PipelineJobProcessor:
                         )
                         GLOBAL_JOB_EVENT_BUS.emit_state(job_id=job.job_id, project_id=job.project_id, stage=job.stage, message="keyframe_verify=done")
                         GLOBAL_JOB_EVENT_BUS.emit_progress(job_id=job.job_id, project_id=job.project_id, stage=job.stage, progress=job.progress, message="progress=0.98")
+
+                    # Persist the backfilled plan (keyframes now carry assetId /
+                    # contentUrl). Without this, job.external_plan keeps the raw
+                    # LLM plan whose keyframes have no assetId; any later rerun
+                    # that skips extract_keyframes (transcribe / assemble_result
+                    # rerun) would write assetId=None into Result and make
+                    # /results/latest fail ResultDTO validation (500), causing
+                    # the results page to flicker between views.
+                    try:
+                        _plan_for_cache = dict(plan)
+                        _plan_for_cache["contentBlocks"] = content_blocks
+                        job.external_plan = _plan_for_cache
+                        job.updated_at_ms = _now_ms()
+                        session.add(job)
+                        session.commit()
+                    except Exception as _kf_persist_exc:
+                        _log(
+                            job_id=job.job_id,
+                            project_id=job.project_id,
+                            stage=job.stage,
+                            level="warning",
+                            message=f"keyframe asset backfill persist failed: {_kf_persist_exc}",
+                        )
+
                     _step_succeed(session=session, job=job, stage="extract_keyframes")
                 else:
                     _log(job_id=job.job_id, project_id=job.project_id, stage="keyframes", level="info", message="extract_keyframes skipped (already succeeded)")
+                    # Best-effort: backfill missing keyframe assetIds from assets
+                    # already persisted for this project (legacy jobs whose plan
+                    # cache predates the backfill persist), and drop keyframes
+                    # that still have no asset so ResultDTO cannot 500.
+                    _kf_dropped = _backfill_keyframe_assets_from_db(
+                        session=session,
+                        project_id=project.project_id,
+                        content_blocks=content_blocks,
+                    )
+                    if _kf_dropped:
+                        _log(
+                            job_id=job.job_id,
+                            project_id=job.project_id,
+                            stage="keyframes",
+                            level="warning",
+                            message=f"extract_keyframes skipped; dropped {_kf_dropped} keyframes without assetId",
+                        )
                     keyframes_artifacts = type("_KeyframeArtifacts", (), {
-                        "asset_refs": _collect_plan_asset_refs(plan),
+                        "asset_refs": _collect_plan_asset_refs({"contentBlocks": content_blocks}),
                         "keyframes_by_time": {},
                     })()
 
@@ -1797,9 +1958,20 @@ class PipelineJobProcessor:
                         row.mindmap = mindmap
                         row.asset_refs = asset_refs or []
                         row.updated_at_ms = now_ms
+                        # Record the analysis style used so exports can annotate it.
+                        try:
+                            _style_now = get_app_setting(session, "analysis_style")
+                            _custom_now = get_app_setting(session, "analysis_custom_prompt")
+                            _note_json = dict(row.note_json or {})
+                            _note_json["analysisStyle"] = _style_now or ""
+                            _note_json["analysisCustomPrompt"] = _custom_now or ""
+                            row.note_json = _note_json
+                        except Exception:
+                            pass
                         flag_modified(row, "content_blocks")
                         flag_modified(row, "mindmap")
                         flag_modified(row, "asset_refs")
+                        flag_modified(row, "note_json")
                         project.latest_result_id = result_id
                         project.updated_at_ms = now_ms
                         session.add(project)
@@ -1814,6 +1986,8 @@ class PipelineJobProcessor:
                                     asset_refs=asset_refs,
                                     schema_version=plan.get("schemaVersion") if isinstance(plan.get("schemaVersion"), str) else "2026-02-06",
                                     pipeline_version=os.environ.get("PIPELINE_VERSION") or "0",
+                                    analysis_style=normalize_style(get_app_setting(session, "analysis_style")),
+                                    analysis_custom_prompt=get_app_setting(session, "analysis_custom_prompt"),
                                 )
 
                     _step_check_timeout(session=session, job=job, stage="assemble_result")

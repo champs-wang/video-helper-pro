@@ -22,6 +22,38 @@ from core.schemas.results import ResultDTO
 router = APIRouter(tags=["results"])
 
 
+def _sanitize_content_blocks(content_blocks: list[dict]) -> list[dict]:
+	"""Defensive cleanup before ResultDTO validation.
+
+	Legacy results may contain keyframe entries with assetId=None (e.g. the
+	extract_keyframes stage produced placeholders that never got backfilled).
+	ResultDTO requires assetId: str, so such entries crash the endpoint with
+	500 and make the results page flicker between views. Drop them here so
+	the latest result stays readable regardless of historical data.
+	"""
+	if not isinstance(content_blocks, list):
+		return content_blocks
+	sanitized = []
+	for block in content_blocks:
+		if not isinstance(block, dict):
+			sanitized.append(block)
+			continue
+		block = dict(block)
+		highlights = block.get("highlights")
+		if isinstance(highlights, list):
+			cleaned_highlights = []
+			for h in highlights:
+				h = dict(h)
+				kfs = h.get("keyframes")
+				if isinstance(kfs, list):
+					keep = [kf for kf in kfs if isinstance(kf, dict) and kf.get("assetId")]
+					h["keyframes"] = keep if keep else None
+				cleaned_highlights.append(h)
+			block["highlights"] = cleaned_highlights
+		sanitized.append(block)
+	return sanitized
+
+
 @router.get("/projects/{projectId}/results/latest", response_model=ResultDTO)
 def get_latest_result(projectId: str, request: Request, session: Session = Depends(get_db_session)):
 	project = get_project_by_id(session, projectId)
@@ -65,7 +97,7 @@ def get_latest_result(projectId: str, request: Request, session: Session = Depen
 		schemaVersion=result.schema_version,
 		pipelineVersion=result.pipeline_version,
 		createdAtMs=result.created_at_ms,
-		contentBlocks=result.content_blocks,
+		contentBlocks=_sanitize_content_blocks(result.content_blocks),
 		mindmap=result.mindmap,
 		assetRefs=result.asset_refs,
 	)

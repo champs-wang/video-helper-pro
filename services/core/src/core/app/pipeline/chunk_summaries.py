@@ -13,6 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
 
+from core.app.pipeline.analysis_style import style_prefix
 from core.app.pipeline.analyze_provider import AnalyzeError, AnalyzeProvider, llm_provider_for_jobs
 from core.app.pipeline.llm_json_repair import repair_json_with_llm, _read_dump_ref_text, _validation_issue_from_exception
 from core.contracts.error_codes import ErrorCode
@@ -302,7 +303,7 @@ def _chunk_text(segments: list[dict], *, max_chars: int) -> str:
     return "\n".join(out)
 
 
-def _build_chunk_summary_request(*, chunk: Chunk, output_language: str | None) -> dict:
+def _build_chunk_summary_request(*, chunk: Chunk, output_language: str | None, analysis_style: str | None = None, custom_prompt: str | None = None) -> dict:
     lang = (output_language or "").strip()
     lang_hint = ""
     if lang and lang.lower() != "auto":
@@ -332,6 +333,7 @@ def _build_chunk_summary_request(*, chunk: Chunk, output_language: str | None) -
         "- keyMoments[] item: {timeMs:int, label:string}. label is a short reason/title. timeMs must be within [startMs,endMs). "
         f"Hard limits: summary length <= {summary_max_chars} chars; points <= {max_points}; terms <= {max_terms}; keyMoments <= {max_moments}. "
         + (" " + lang_hint if lang_hint else "")
+        + style_prefix(analysis_style, custom_prompt)
     )
 
     user_payload = {
@@ -511,6 +513,8 @@ def ensure_chunk_summaries(
 	transcript_meta: dict | None,
 	output_language: str | None,
 	duration_ms: int | None = None,
+	analysis_style: str | None = None,
+	custom_prompt: str | None = None,
 	llm_transport: object | None = None,
 ) -> list[dict]:
 	"""Compute (or reuse) chunk summaries for long-video planning.
@@ -656,7 +660,7 @@ def ensure_chunk_summaries(
 					pass
 
 		t_chunk_start = time.perf_counter()
-		req = _build_chunk_summary_request(chunk=c, output_language=output_language)
+		req = _build_chunk_summary_request(chunk=c, output_language=output_language, analysis_style=analysis_style, custom_prompt=custom_prompt)
 		messages = req.get("messages")
 		if not isinstance(messages, list):
 			raise AnalyzeError(
