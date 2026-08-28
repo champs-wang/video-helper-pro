@@ -1,6 +1,6 @@
-{
+﻿{
   "name": "video-helper-pro",
-  "version": "2.3.6",
+  "version": "2.3.7",
   "private": true,
   "description": "Video Helper Pro Desktop Application",
   "repository": {
@@ -41,7 +41,7 @@
       }
     ],
     "productName": "Video Helper Pro",
-    "copyright": "Copyright 漏 2025 Video Helper Pro",
+    "copyright": "Copyright 婕?2025 Video Helper Pro",
     "directories": {
       "output": "release",
       "buildResources": "resources"
@@ -133,3 +133,4 @@
     }
   }
 }
+

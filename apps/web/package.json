@@ -1,6 +1,6 @@
-{
+﻿{
     "name":  "video-helper-pro-web",
-    "version":  "2.3.6",
+    "version": "2.3.7",
     "private":  true,
     "scripts":  {
                     "dev":  "next dev --webpack",
@@ -48,3 +48,5 @@
                             "typescript":  "5.9.3"
                         }
 }
+
+

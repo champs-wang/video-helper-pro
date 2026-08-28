@@ -217,6 +217,16 @@ def _read_http_error_body(raw: bytes | str | None) -> str:
 		return ""
 
 
+def _parse_retry_after(retry_after: str | None, attempt: int, default_max: float = 30.0) -> float:
+	"""Parse Retry-After header into seconds; fall back to capped exponential backoff."""
+	if retry_after:
+		try:
+			return min(default_max, max(0.0, float(retry_after.strip())))
+		except (TypeError, ValueError):
+			pass
+	return min(8.0, 0.5 * (2 ** (attempt - 1)))
+
+
 def _upstream_http_error_details(*, task_name: str, status: int, error_body: str) -> dict[str, Any]:
 	details: dict[str, Any] = {
 		"reason": "upstream_error",
@@ -538,6 +548,7 @@ class LLMAnalyzeProvider:
 		full_text: str | None = None
 		status: int | None = None
 		error_body = ""
+		retry_after: str | None = None
 		chunk_count = 0
 		stream_elapsed_s = 0.0
 		raw_usage: dict[str, Any] | None = None
@@ -551,9 +562,10 @@ class LLMAnalyzeProvider:
 					status = int(stream.status_code)
 					# For error status codes, read body from stream for error details.
 					if status >= 400:
+						retry_after = stream.headers.get("Retry-After")
 						error_body = _read_http_error_body(stream.read())
-						break
-					full_text, chunk_count, raw_usage = _parse_openai_sse_chunks(_iter_lines_with_cancel(stream.iter_lines(), should_cancel, task_name))
+					else:
+						full_text, chunk_count, raw_usage = _parse_openai_sse_chunks(_iter_lines_with_cancel(stream.iter_lines(), should_cancel, task_name))
 				stream_elapsed_s = time.perf_counter() - t_stream_start
 			except httpx.TimeoutException:
 				if attempt < max_attempts:
@@ -589,6 +601,12 @@ class LLMAnalyzeProvider:
 			# Retry on transient upstream failures.
 			if status is not None and status >= 500 and attempt < max_attempts:
 				time.sleep(min(8.0, 0.5 * (2 ** (attempt - 1))))
+				continue
+			if status == 429 and attempt < max_attempts:
+				# Rate limited: honor Retry-After when present, else capped exponential backoff.
+				delay = _parse_retry_after(retry_after, attempt)
+				logger.info("[LLM] rate limited task=%s attempt=%s/%s retry_after=%s delay=%.1fs", task_name, attempt, max_attempts, retry_after, delay)
+				time.sleep(delay)
 				continue
 			break
 
@@ -812,6 +830,7 @@ class AnthropicAnalyzeProvider:
 		full_text: str | None = None
 		status: int | None = None
 		error_body = ""
+		retry_after: str | None = None
 		chunk_count = 0
 		stream_elapsed_s = 0.0
 		raw_usage: dict[str, int] | None = None
@@ -824,9 +843,10 @@ class AnthropicAnalyzeProvider:
 				with self._client.stream("POST", self._endpoint_url(), json=payload) as stream:
 					status = int(stream.status_code)
 					if status >= 400:
+						retry_after = stream.headers.get("Retry-After")
 						error_body = _read_http_error_body(stream.read())
-						break
-					full_text, chunk_count, raw_usage = _parse_anthropic_sse_chunks(_iter_lines_with_cancel(stream.iter_lines(), should_cancel, task_name))
+					else:
+						full_text, chunk_count, raw_usage = _parse_anthropic_sse_chunks(_iter_lines_with_cancel(stream.iter_lines(), should_cancel, task_name))
 				stream_elapsed_s = time.perf_counter() - t_stream_start
 			except httpx.TimeoutException:
 				if attempt < max_attempts:
@@ -859,6 +879,11 @@ class AnthropicAnalyzeProvider:
 
 			if status is not None and status >= 500 and attempt < max_attempts:
 				time.sleep(min(8.0, 0.5 * (2 ** (attempt - 1))))
+				continue
+			if status == 429 and attempt < max_attempts:
+				delay = _parse_retry_after(retry_after, attempt)
+				logger.info("[LLM] rate limited task=%s attempt=%s/%s retry_after=%s delay=%.1fs", task_name, attempt, max_attempts, retry_after, delay)
+				time.sleep(delay)
 				continue
 			break
 

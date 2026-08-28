@@ -638,7 +638,7 @@ def ensure_chunk_summaries(
 			out.append(payload)
 		return out
 
-	max_concurrency = _clamp_int(_env_int("CHUNK_LLM_MAX_CONCURRENCY", 5), 1, 32)
+	max_concurrency = _clamp_int(_env_int("CHUNK_LLM_MAX_CONCURRENCY", 3), 1, 32)
 
 	# Stats tracking
 	chunk_stats: dict[str, Any] = {"total": len(chunks), "cached": 0, "computed": 0, "repaired": 0}

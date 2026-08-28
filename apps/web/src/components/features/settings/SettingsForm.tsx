@@ -590,7 +590,7 @@ function ProviderLlmCard({
                             title={t("deleteProvider")}
                             className="p-1.5 xl:p-2 text-stone-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
                         >
-                            <svg className="w-4 h-4 xl:w-5 xl:h-5" fill="none" viewBox="0 0 24 24">
+                            <svg className="w-4 h-4 xl:w-5 xl:h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                 <path
                                     strokeLinecap="round"
                                     strokeLinejoin="round"
@@ -759,7 +759,7 @@ function ProviderLlmCard({
                                             title={t("deleteModel")}
                                             className="p-2 text-stone-400 hover:text-red-500 hover:bg-red-50 rounded-xl border border-stone-200 transition-colors"
                                         >
-                                            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24">
+                                            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
                                             </svg>
                                         </button>
@@ -1094,6 +1094,7 @@ export function SettingsForm() {
     const [showAddProvider, setShowAddProvider] = useState(false);
     const [testingProviderId, setTestingProviderId] = useState<string | null>(null);
     const [providerTestErrors, setProviderTestErrors] = useState<Record<string, string>>({});
+    const [activeTestInfo, setActiveTestInfo] = useState<{ ok: boolean; latencyMs?: number; error?: string } | null>(null);
 
     const isLoading = catalogLoading || activeLoading;
     const isError = catalogError || activeError;
@@ -1158,13 +1159,15 @@ export function SettingsForm() {
     };
 
     const handleTestConnection = async () => {
+        setActiveTestInfo(null);
         try {
             const result = await testConnection.mutateAsync();
             if (result.ok) {
-                showSuccess(t("testSuccess", { latency: result.latencyMs ?? 0 }));
+                setActiveTestInfo({ ok: true, latencyMs: result.latencyMs ?? 0 });
             }
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
         } catch (err: any) {
+            setActiveTestInfo({ ok: false, error: err?.message || t("unknownError") });
             console.error("Connection test failed:", err);
         }
     };
@@ -1293,12 +1296,15 @@ export function SettingsForm() {
                                 isPending={testConnection.isPending}
                             />
                         </div>
-                        {testConnection.isError && (
-                            <div className="mt-3 p-3 bg-red-50 border border-red-200 rounded-xl text-red-700 text-sm">
-                                {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
-                                {t("testFailed", { error: (testConnection.error as any)?.message || t("unknownError") })}
+                        {activeTestInfo?.ok ? (
+                            <div className="mt-3 p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-700 text-sm">
+                                {t("testSuccess", { latency: activeTestInfo.latencyMs ?? 0 })}
                             </div>
-                        )}
+                        ) : activeTestInfo?.ok === false ? (
+                            <div className="mt-3 p-3 bg-red-50 border border-red-200 rounded-xl text-red-700 text-sm">
+                                {t("testFailed", { error: activeTestInfo.error || t("unknownError") })}
+                            </div>
+                        ) : null}
                     </div>
                 </div>
             ) : (
